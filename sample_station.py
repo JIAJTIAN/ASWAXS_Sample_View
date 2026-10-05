@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFrame,
     QScrollArea, QTableWidget, QTableWidgetItem, QComboBox,
     QSpinBox, QDoubleSpinBox, QFormLayout, QSizePolicy,
-    QMainWindow, QMenu,
+    QMainWindow, QMenu, QGraphicsRectItem,
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, pyqtSlot, QObject, QEvent,
@@ -521,6 +521,14 @@ class SampleStation(QMainWindow):
         self._combined_show_sequence_cb.setChecked(True)
         self._combined_show_sequence_cb.toggled.connect(self._update_combined_overlay)
         bar.addWidget(self._combined_show_sequence_cb)
+        self._combined_roi_only_cb = QCheckBox("ROI only")
+        self._combined_roi_only_cb.setChecked(True)
+        self._combined_roi_only_cb.setToolTip(
+            "Only show positions whose pixel location falls inside the camera ROI.\n"
+            "Points outside the ROI are less accurate due to calibration limits."
+        )
+        self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
+        bar.addWidget(self._combined_roi_only_cb)
         v.addLayout(bar)
 
         # Image view — separate ViewBox so it doesn't share state with the Camera tab
@@ -536,11 +544,17 @@ class SampleStation(QMainWindow):
         self._comb_selection = pg.ScatterPlotItem()
         self._comb_seq_outer = pg.PlotCurveItem(pen=pg.mkPen("#93c5fd", width=4))
         self._comb_seq_inner = pg.PlotCurveItem(pen=pg.mkPen("#3b82f6", width=1.5))
+        self._comb_roi_rect  = QGraphicsRectItem()
+        self._comb_roi_rect.setPen(pg.mkPen("#f59e0b", width=2,
+                                            style=Qt.PenStyle.DashLine))
+        self._comb_roi_rect.setBrush(pg.mkBrush(None))
+        self._comb_roi_rect.setZValue(10)
         self._comb_labels    = []   # pg.TextItem list, rebuilt on update
         self._comb_last_dims = (0, 0)   # (width, height) — set range only on change
         for item in (self._comb_seq_outer, self._comb_seq_inner,
                      self._comb_scatter, self._comb_selection):
             self._comb_vb.addItem(item)
+        self._comb_vb.addItem(self._comb_roi_rect)
 
         v.addWidget(self._comb_gfx, stretch=1)
         return w
@@ -573,6 +587,12 @@ class SampleStation(QMainWindow):
                 pass
         self._comb_labels = []
 
+        # Draw ROI boundary
+        v = self._roi_vals
+        self._comb_roi_rect.setRect(QRectF(
+            v['MinX'], v['MinY'], v['SizeX'], v['SizeY']
+        ))
+
         positions = getattr(self, 'pos_tab', None)
         if positions is None:
             return
@@ -585,8 +605,11 @@ class SampleStation(QMainWindow):
             return
 
         ref_x, ref_y = self._beam_ref_pixel()
-        mx_sp   = self.x_motor.get_rbv()
-        my_sp   = self.y_motor.get_rbv()
+        mx_rbv  = self.x_motor.get_rbv()
+        my_rbv  = self.y_motor.get_rbv()
+        roi_only = self._combined_roi_only_cb.isChecked()
+        roi_x0, roi_y0 = float(v['MinX']), float(v['MinY'])
+        roi_x1, roi_y1 = roi_x0 + v['SizeX'], roi_y0 + v['SizeY']
 
         from position_models import ROLE_COLORS
         from PyQt6.QtGui import QColor as _QC
@@ -594,10 +617,12 @@ class SampleStation(QMainWindow):
         spots = []
         px_xs, px_ys = [], []
         for i, pos in enumerate(positions):
-            px = ref_x + (float(pos.get("x", 0)) - mx_sp) / self.cf
-            py = ref_y + (float(pos.get("y", 0)) - my_sp) / self.cf
+            px = ref_x + (float(pos.get("x", 0)) - mx_rbv) / self.cf
+            py = ref_y + (float(pos.get("y", 0)) - my_rbv) / self.cf
             px_xs.append(px)
             px_ys.append(py)
+            if roi_only and not (roi_x0 <= px <= roi_x1 and roi_y0 <= py <= roi_y1):
+                continue
             role   = str(pos.get("role", "Sample") or "Sample")
             hex_c  = ROLE_COLORS.get(role, "#888888")
             qc     = _QC(hex_c)
@@ -610,7 +635,7 @@ class SampleStation(QMainWindow):
 
         self._comb_scatter.setData(spots)
 
-        # Selected point highlight
+        # Selected point highlight (show even if outside ROI)
         sel_rows = self.pos_tab._selected_rows
         if sel_rows:
             sxs = [px_xs[r] for r in sel_rows if 0 <= r < len(px_xs)]
