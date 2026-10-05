@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFrame,
     QScrollArea, QTableWidget, QTableWidgetItem, QComboBox,
     QSpinBox, QDoubleSpinBox, QFormLayout, QSizePolicy,
-    QMainWindow, QMenu, QGraphicsRectItem,
+    QMainWindow, QMenu,
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, pyqtSlot, QObject, QEvent,
@@ -544,17 +544,22 @@ class SampleStation(QMainWindow):
         self._comb_selection = pg.ScatterPlotItem()
         self._comb_seq_outer = pg.PlotCurveItem(pen=pg.mkPen("#93c5fd", width=4))
         self._comb_seq_inner = pg.PlotCurveItem(pen=pg.mkPen("#3b82f6", width=1.5))
-        self._comb_roi_rect  = QGraphicsRectItem()
-        self._comb_roi_rect.setPen(pg.mkPen("#f59e0b", width=2,
-                                            style=Qt.PenStyle.DashLine))
-        self._comb_roi_rect.setBrush(pg.mkBrush(None))
-        self._comb_roi_rect.setZValue(10)
+        # Draggable/resizable plot-ROI — independent of the camera ROI
+        v0 = self._roi_vals
+        self._comb_plot_roi = pg.RectROI(
+            [v0['MinX'], v0['MinY']],
+            [v0['SizeX'], v0['SizeY']],
+            pen=pg.mkPen("#f59e0b", width=2),
+            handlePen=pg.mkPen("#f59e0b", width=2),
+            handleSize=10,
+        )
+        self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
         self._comb_labels    = []   # pg.TextItem list, rebuilt on update
         self._comb_last_dims = (0, 0)   # (width, height) — set range only on change
         for item in (self._comb_seq_outer, self._comb_seq_inner,
                      self._comb_scatter, self._comb_selection):
             self._comb_vb.addItem(item)
-        self._comb_vb.addItem(self._comb_roi_rect)
+        self._comb_vb.addItem(self._comb_plot_roi)
 
         v.addWidget(self._comb_gfx, stretch=1)
         return w
@@ -587,12 +592,6 @@ class SampleStation(QMainWindow):
                 pass
         self._comb_labels = []
 
-        # Draw ROI boundary
-        v = self._roi_vals
-        self._comb_roi_rect.setRect(QRectF(
-            v['MinX'], v['MinY'], v['SizeX'], v['SizeY']
-        ))
-
         positions = getattr(self, 'pos_tab', None)
         if positions is None:
             return
@@ -608,8 +607,10 @@ class SampleStation(QMainWindow):
         mx_rbv  = self.x_motor.get_rbv()
         my_rbv  = self.y_motor.get_rbv()
         roi_only = self._combined_roi_only_cb.isChecked()
-        roi_x0, roi_y0 = float(v['MinX']), float(v['MinY'])
-        roi_x1, roi_y1 = roi_x0 + v['SizeX'], roi_y0 + v['SizeY']
+        rp = self._comb_plot_roi.pos()
+        rs = self._comb_plot_roi.size()
+        roi_x0, roi_y0 = float(rp.x()), float(rp.y())
+        roi_x1, roi_y1 = roi_x0 + float(rs.x()), roi_y0 + float(rs.y())
 
         from position_models import ROLE_COLORS
         from PyQt6.QtGui import QColor as _QC
@@ -636,7 +637,7 @@ class SampleStation(QMainWindow):
         self._comb_scatter.setData(spots)
 
         # Selected point highlight (show even if outside ROI)
-        sel_rows = self.pos_tab._selected_rows
+        sel_rows = self.pos_tab._selected_rows()
         if sel_rows:
             sxs = [px_xs[r] for r in sel_rows if 0 <= r < len(px_xs)]
             sys_ = [px_ys[r] for r in sel_rows if 0 <= r < len(px_ys)]
