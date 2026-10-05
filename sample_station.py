@@ -524,11 +524,20 @@ class SampleStation(QMainWindow):
         self._combined_roi_only_cb = QCheckBox("ROI only")
         self._combined_roi_only_cb.setChecked(True)
         self._combined_roi_only_cb.setToolTip(
-            "Only show positions whose pixel location falls inside the camera ROI.\n"
-            "Points outside the ROI are less accurate due to calibration limits."
+            "Only show positions whose pixel location falls inside the plot ROI box.\n"
+            "Points outside are less accurate due to calibration limits."
         )
         self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
         bar.addWidget(self._combined_roi_only_cb)
+        bar.addWidget(QLabel("Box size (px):"))
+        self._comb_roi_size_spin = QSpinBox()
+        self._comb_roi_size_spin.setRange(10, 9999)
+        v0 = self._roi_vals
+        _default_box = max(v0['SizeX'], v0['SizeY'], 200)
+        self._comb_roi_size_spin.setValue(_default_box)
+        self._comb_roi_size_spin.setFixedWidth(70)
+        self._comb_roi_size_spin.valueChanged.connect(self._on_comb_roi_size_changed)
+        bar.addWidget(self._comb_roi_size_spin)
         v.addLayout(bar)
 
         # Image view — separate ViewBox so it doesn't share state with the Camera tab
@@ -544,15 +553,18 @@ class SampleStation(QMainWindow):
         self._comb_selection = pg.ScatterPlotItem()
         self._comb_seq_outer = pg.PlotCurveItem(pen=pg.mkPen("#93c5fd", width=4))
         self._comb_seq_inner = pg.PlotCurveItem(pen=pg.mkPen("#3b82f6", width=1.5))
-        # Draggable/resizable plot-ROI — independent of the camera ROI
-        v0 = self._roi_vals
+        # Square plot-ROI centred on the camera ROI — user can drag to reposition
+        cx = v0['MinX'] + v0['SizeX'] / 2.0
+        cy = v0['MinY'] + v0['SizeY'] / 2.0
+        s  = _default_box
         self._comb_plot_roi = pg.RectROI(
-            [v0['MinX'], v0['MinY']],
-            [v0['SizeX'], v0['SizeY']],
+            [cx - s / 2, cy - s / 2], [s, s],
             pen=pg.mkPen("#f59e0b", width=2),
             handlePen=pg.mkPen("#f59e0b", width=2),
         )
         self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
+        # Snap to square whenever the user finishes resizing
+        self._comb_plot_roi.sigRegionChangeFinished.connect(self._snap_comb_roi_square)
         self._comb_labels    = []   # pg.TextItem list, rebuilt on update
         self._comb_last_dims = (0, 0)   # (width, height) — set range only on change
         for item in (self._comb_seq_outer, self._comb_seq_inner,
@@ -567,6 +579,30 @@ class SampleStation(QMainWindow):
         # Refresh combined view whenever the user switches to it
         if self.tabs.tabText(idx) == "Combined View":
             self._update_combined_overlay()
+
+    def _on_comb_roi_size_changed(self, size: int):
+        """Spinbox changed — resize the plot ROI to a square keeping its current centre."""
+        pos  = self._comb_plot_roi.pos()
+        old  = self._comb_plot_roi.size()
+        cx   = pos.x() + old.x() / 2.0
+        cy   = pos.y() + old.y() / 2.0
+        s    = float(size)
+        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+        self._comb_plot_roi.setSize([s, s])
+
+    def _snap_comb_roi_square(self):
+        """After a drag-resize, snap the plot ROI back to a square (max side) and sync spinbox."""
+        pos  = self._comb_plot_roi.pos()
+        size = self._comb_plot_roi.size()
+        w, h = size.x(), size.y()
+        s    = max(abs(w), abs(h))
+        cx   = pos.x() + w / 2.0
+        cy   = pos.y() + h / 2.0
+        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+        self._comb_plot_roi.setSize([s, s])
+        self._comb_roi_size_spin.blockSignals(True)
+        self._comb_roi_size_spin.setValue(int(round(s)))
+        self._comb_roi_size_spin.blockSignals(False)
 
     def _update_combined_overlay(self, _=None):
         """Repaint the combined-view tab: copy latest frame + draw position overlay."""
