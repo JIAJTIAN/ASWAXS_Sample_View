@@ -565,8 +565,9 @@ class SampleStation(QMainWindow):
         self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
         # Snap to square whenever the user finishes resizing
         self._comb_plot_roi.sigRegionChangeFinished.connect(self._snap_comb_roi_square)
-        self._comb_labels    = []   # pg.TextItem list, rebuilt on update
-        self._comb_last_dims = (0, 0)   # (width, height) — set range only on change
+        self._comb_labels      = []   # pg.TextItem list, rebuilt on update
+        self._comb_last_dims   = (0, 0)   # (width, height) — set range only on change
+        self._comb_roi_centered = False   # centred on first tab open
         for item in (self._comb_seq_outer, self._comb_seq_inner,
                      self._comb_scatter, self._comb_selection):
             self._comb_vb.addItem(item)
@@ -578,7 +579,19 @@ class SampleStation(QMainWindow):
     def _on_tab_changed(self, idx: int):
         # Refresh combined view whenever the user switches to it
         if self.tabs.tabText(idx) == "Combined View":
+            if not self._comb_roi_centered:
+                self._center_comb_plot_roi()
+                self._comb_roi_centered = True
             self._update_combined_overlay()
+
+    def _center_comb_plot_roi(self):
+        """Centre the plot ROI square on the current camera ROI."""
+        v  = self._roi_vals
+        cx = v['MinX'] + v['SizeX'] / 2.0
+        cy = v['MinY'] + v['SizeY'] / 2.0
+        s  = float(self._comb_roi_size_spin.value())
+        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+        self._comb_plot_roi.setSize([s, s])
 
     def _on_comb_roi_size_changed(self, size: int):
         """Spinbox changed — resize the plot ROI to a square keeping its current centre."""
