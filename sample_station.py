@@ -551,7 +551,6 @@ class SampleStation(QMainWindow):
             [v0['SizeX'], v0['SizeY']],
             pen=pg.mkPen("#f59e0b", width=2),
             handlePen=pg.mkPen("#f59e0b", width=2),
-            handleSize=10,
         )
         self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
         self._comb_labels    = []   # pg.TextItem list, rebuilt on update
