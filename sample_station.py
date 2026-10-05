@@ -605,17 +605,23 @@ class SampleStation(QMainWindow):
 
     def _snap_comb_roi_square(self):
         """After a drag-resize, snap the plot ROI back to a square (max side) and sync spinbox."""
-        pos  = self._comb_plot_roi.pos()
-        size = self._comb_plot_roi.size()
-        w, h = size.x(), size.y()
-        s    = max(abs(w), abs(h))
-        cx   = pos.x() + w / 2.0
-        cy   = pos.y() + h / 2.0
-        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
-        self._comb_plot_roi.setSize([s, s])
-        self._comb_roi_size_spin.blockSignals(True)
-        self._comb_roi_size_spin.setValue(int(round(s)))
-        self._comb_roi_size_spin.blockSignals(False)
+        if getattr(self, '_snapping_roi', False):
+            return
+        self._snapping_roi = True
+        try:
+            pos  = self._comb_plot_roi.pos()
+            size = self._comb_plot_roi.size()
+            w, h = size.x(), size.y()
+            s    = max(abs(w), abs(h))
+            cx   = pos.x() + w / 2.0
+            cy   = pos.y() + h / 2.0
+            self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+            self._comb_plot_roi.setSize([s, s])
+            self._comb_roi_size_spin.blockSignals(True)
+            self._comb_roi_size_spin.setValue(int(round(s)))
+            self._comb_roi_size_spin.blockSignals(False)
+        finally:
+            self._snapping_roi = False
 
     def _update_combined_overlay(self, _=None):
         """Repaint the combined-view tab: copy latest frame + draw position overlay."""
