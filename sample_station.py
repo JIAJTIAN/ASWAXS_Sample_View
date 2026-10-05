@@ -113,6 +113,7 @@ class SampleStation(QMainWindow):
         self.cursor_y      = 0
         self.beam_x        = 640
         self.beam_y        = 480
+        self._beam_pos_set = False   # True once user explicitly marks the beam pixel
         self._acquire_pv: PV | None = None
         self._pva_thread = None
         self._center_initialized = False
@@ -536,6 +537,7 @@ class SampleStation(QMainWindow):
         self._comb_seq_outer = pg.PlotCurveItem(pen=pg.mkPen("#93c5fd", width=4))
         self._comb_seq_inner = pg.PlotCurveItem(pen=pg.mkPen("#3b82f6", width=1.5))
         self._comb_labels    = []   # pg.TextItem list, rebuilt on update
+        self._comb_last_dims = (0, 0)   # (width, height) — set range only on change
         for item in (self._comb_seq_outer, self._comb_seq_inner,
                      self._comb_scatter, self._comb_selection):
             self._comb_vb.addItem(item)
@@ -554,11 +556,14 @@ class SampleStation(QMainWindow):
         if self.image is not None:
             self._comb_image.setImage(self.image, autoLevels=False,
                                       levels=(0, 255))
-            self._comb_vb.setRange(
-                xRange=(0, self.image_width),
-                yRange=(0, self.image_height),
-                padding=0,
-            )
+            dims = (self.image_width, self.image_height)
+            if dims != self._comb_last_dims:
+                self._comb_vb.setRange(
+                    xRange=(0, self.image_width),
+                    yRange=(0, self.image_height),
+                    padding=0,
+                )
+                self._comb_last_dims = dims
 
         # Remove old text labels
         for lbl in self._comb_labels:
@@ -579,11 +584,9 @@ class SampleStation(QMainWindow):
             self._comb_seq_inner.setData([], [])
             return
 
-        v       = self._roi_vals
-        ref_x   = v['MinX'] + v['SizeX'] / 2
-        ref_y   = v['MinY'] + v['SizeY'] / 2
-        mx_sp   = self.x_motor.get_sp()
-        my_sp   = self.y_motor.get_sp()
+        ref_x, ref_y = self._beam_ref_pixel()
+        mx_sp   = self.x_motor.get_rbv()
+        my_sp   = self.y_motor.get_rbv()
 
         from position_models import ROLE_COLORS
         from PyQt6.QtGui import QColor as _QC
@@ -1185,6 +1188,17 @@ class SampleStation(QMainWindow):
     def _update_beam_label(self):
         self.beam_lbl.setText(f"BeamX={self.beam_x:4d}, BeamY={self.beam_y:4d}")
 
+    def _beam_ref_pixel(self) -> tuple[float, float]:
+        """Return the (ref_px, ref_py) anchor used for motor↔pixel conversion.
+
+        If the user has explicitly marked the beam position, use that.
+        Otherwise fall back to the ROI center (MinX+SizeX/2, MinY+SizeY/2).
+        """
+        if self._beam_pos_set:
+            return float(self.beam_x), float(self.beam_y)
+        v = self._roi_vals
+        return v['MinX'] + v['SizeX'] / 2.0, v['MinY'] + v['SizeY'] / 2.0
+
     @pyqtSlot(object)
     def _on_camera_click(self, event):
         try:
@@ -1215,10 +1229,9 @@ class SampleStation(QMainWindow):
 
         if 0 <= x < self.image_width and 0 <= y < self.image_height:
             v = self._roi_vals
-            ref_x = v['MinX'] + v['SizeX'] / 2
-            ref_y = v['MinY'] + v['SizeY'] / 2
-            motor_x = self.x_motor.get_sp() + self.cf * (x - ref_x)
-            motor_y = self.y_motor.get_sp() + self.cf * (y - ref_y)
+            ref_x, ref_y = self._beam_ref_pixel()
+            motor_x = self.x_motor.get_rbv() + self.cf * (x - ref_x)
+            motor_y = self.y_motor.get_rbv() + self.cf * (y - ref_y)
 
             if not event._double and self.auto_add_cb.isChecked():
                 # Capture insertion point NOW (before selection can change).
@@ -1252,6 +1265,7 @@ class SampleStation(QMainWindow):
 
         if self.select_beam_cb.isChecked():
             self.beam_x, self.beam_y = x, y
+            self._beam_pos_set = True
             self._update_beam_label()
             self._beam_x_curve.setData(x=[x, x],         y=[y - 10, y + 10])
             self._beam_y_curve.setData(x=[x - 10, x + 10], y=[y, y])
@@ -1269,6 +1283,12 @@ class SampleStation(QMainWindow):
                         continue
                     if line.startswith('cf='):
                         self.cf = float(line.split('=')[1])
+                    elif line.startswith('beam_x='):
+                        self.beam_x = int(line.split('=')[1])
+                        self._beam_pos_set = True
+                    elif line.startswith('beam_y='):
+                        self.beam_y = int(line.split('=')[1])
+                        self._beam_pos_set = True
         except Exception:
             pass
         self.cf_edit.setText(f"{self.cf:.6f}")
@@ -1288,6 +1308,9 @@ class SampleStation(QMainWindow):
             with open(CALIB_FILE, 'w') as f:
                 f.write(f"#Calibration saved {time.asctime()}\n")
                 f.write(f"cf={self.cf:.6f}\n")
+                if self._beam_pos_set:
+                    f.write(f"beam_x={self.beam_x}\n")
+                    f.write(f"beam_y={self.beam_y}\n")
         except Exception as e:
             QMessageBox.warning(self, "File Error", f"Could not save calibration:\n{e}")
 
