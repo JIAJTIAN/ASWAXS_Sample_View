@@ -7,10 +7,11 @@
 import threading
 
 try:
-    from pcaspy import SimpleServer, Driver
+    from pcaspy import SimpleServer, Driver as _Driver
     _PCASPY_OK = True
 except ImportError:
     _PCASPY_OK = False
+    _Driver = object  # fallback base so the class definition below doesn't fail
 
 _PREFIX  = "ASWAXS:"
 _DB = {
@@ -19,7 +20,7 @@ _DB = {
 }
 
 
-class _BeamDriver(Driver):
+class _BeamDriver(_Driver):
     def __init__(self):
         super().__init__()
 
