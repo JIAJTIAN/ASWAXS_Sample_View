@@ -23,6 +23,8 @@ except Exception:
 class MotorPanel(QObject):
     """Motor EPICS logic — exposes sub-widgets for placement in a shared QGridLayout."""
 
+    N_COLS = 14   # grid columns used by place_in_grid
+
     def __init__(self, label="Motor", parent=None):
         super().__init__(parent)
         self._label = label
@@ -103,24 +105,13 @@ class MotorPanel(QObject):
         self.stop_btn.setToolTip("Stop motor")
         self.stop_btn.clicked.connect(self._stop_motor)
 
-        # Low / High soft travel limits
-        self.llm_tag = QLabel("LLM")
-        self.llm_tag.setFixedWidth(28)
-        self.llm_tag.setObjectName("fieldTag")
-
-        self.llm_lbl = QLabel("—")
-        self.llm_lbl.setFixedWidth(65)
-        self.llm_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.llm_lbl.setObjectName("limitLabel")
-
-        self.hlm_tag = QLabel("HLM")
-        self.hlm_tag.setFixedWidth(28)
-        self.hlm_tag.setObjectName("fieldTag")
-
-        self.hlm_lbl = QLabel("—")
-        self.hlm_lbl.setFixedWidth(65)
-        self.hlm_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.hlm_lbl.setObjectName("limitLabel")
+        # Soft travel limits shown compactly as "[LLM, HLM]"
+        self._llm: float | None = None
+        self._hlm: float | None = None
+        self.lim_lbl = QLabel("[—, —]")
+        self.lim_lbl.setObjectName("fieldTag")
+        self.lim_lbl.setMinimumWidth(self.lim_lbl.fontMetrics().horizontalAdvance("[-8888.88, -8888.88]"))
+        self.lim_lbl.setToolTip("Soft travel limits [LLM, HLM]")
 
     def place_in_grid(self, grid, row: int, col_offset: int = 0):
         """Place all sub-widgets into an external QGridLayout at the given row."""
@@ -139,10 +130,7 @@ class MotorPanel(QObject):
         grid.addWidget(self.rev_btn,   row, c+10)
         grid.addWidget(self.fwd_btn,   row, c+11)
         grid.addWidget(self.stop_btn,  row, c+12)
-        grid.addWidget(self.llm_tag,   row, c+13, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.llm_lbl,   row, c+14)
-        grid.addWidget(self.hlm_tag,   row, c+15, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        grid.addWidget(self.hlm_lbl,   row, c+16)
+        grid.addWidget(self.lim_lbl,   row, c+13, A.AlignLeft | A.AlignVCenter)
 
     # ── public API ─────────────────────────────────────────────────────────
 
@@ -230,9 +218,15 @@ class MotorPanel(QObject):
             self.sp_edit.setToolTip(f"Units: {egu}")
             self.step_edit.setToolTip(f"Step units: {egu}")
         elif pvname == f"{b}.LLM":
-            self.llm_lbl.setText(f"{float(value):.3f}")
+            self._llm = float(value)
+            self._update_limits()
         elif pvname == f"{b}.HLM":
-            self.hlm_lbl.setText(f"{float(value):.3f}")
+            self._hlm = float(value)
+            self._update_limits()
+
+    def _update_limits(self):
+        fmt = lambda v: "—" if v is None else f"{v:g}"
+        self.lim_lbl.setText(f"[{fmt(self._llm)}, {fmt(self._hlm)}]")
 
     _CONN_STYLE = {
         "idle":       "background:#9ca3af; color:white;",

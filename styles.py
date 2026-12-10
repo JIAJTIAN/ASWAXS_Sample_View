@@ -286,14 +286,9 @@ def apply_style(widget: QWidget) -> None:
         selection-color: white;
     }
 
-    /* ── Spin boxes ── */
-    QSpinBox, QDoubleSpinBox {
-        background: #ffffff;
-        border: 1px solid #b9c0ca;
-        border-radius: 3px;
-        padding: 2px 5px;
-    }
-    QSpinBox:focus, QDoubleSpinBox:focus { border-color: #2f6fae; }
+    /* Spin boxes are intentionally unstyled: any frame rule here makes Qt draw
+       the arrow buttons with a fallback that breaks between Qt versions.
+       Fusion (set in main) draws them consistently. */
 
     /* ── Menu bar (light theme matching FrameByFrame) ── */
     QMenuBar {

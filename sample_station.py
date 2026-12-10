@@ -294,49 +294,45 @@ class SampleStation(QMainWindow):
         self.bx_motor = MotorPanel("Beam X")
         self.by_motor = MotorPanel("Beam Y")
 
-        # Single shared grid — all motor sub-widgets share column definitions
-        # Columns 0-12: X/Y/Z motors; 13: stretch; 14: right-side extras
-        # Column 15: vertical separator; columns 16-28: Beam X/Y; 29: stretch
+        # Single shared grid — all motor sub-widgets share column definitions.
+        # [0, N): X/Y/Z motors · N: stretch · N+1: extras · N+2: separator
+        # [N+3, 2N+3): beam motors · 2N+3: stretch
+        n = MotorPanel.N_COLS
+        extras_col, sep_col, beam_col = n + 1, n + 2, n + 3
         grid_w = QWidget()
         grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(0)
-        grid.setColumnStretch(13, 1)   # spacer between sample-motor cols and right extras
-        grid.setColumnStretch(29, 1)   # spacer after beam-motor cols
+        grid.setColumnStretch(n, 1)
+        grid.setColumnStretch(beam_col + n, 1)
 
         # Motor rows at grid rows 0, 2, 4; separators at 1, 3
         self.x_motor.place_in_grid(grid, 0)
         self.y_motor.place_in_grid(grid, 2)
         self.z_motor.place_in_grid(grid, 4)
 
-        # Vertical separator between sample motors and beam motors
         sep_v = QFrame()
         sep_v.setFrameShape(QFrame.Shape.VLine)
         sep_v.setObjectName("motorSep")
-        grid.addWidget(sep_v, 0, 15, 5, 1)  # span all 5 rows
+        grid.addWidget(sep_v, 0, sep_col, 5, 1)
 
-        # Beam motors at col_offset=16; rows 0 and 2 (with separator at row 1)
-        self.bx_motor.place_in_grid(grid, 0, col_offset=16)
-        self.by_motor.place_in_grid(grid, 2, col_offset=16)
+        self.bx_motor.place_in_grid(grid, 0, col_offset=beam_col)
+        self.by_motor.place_in_grid(grid, 2, col_offset=beam_col)
 
         sep0 = QFrame(); sep0.setFrameShape(QFrame.Shape.HLine); sep0.setObjectName("motorSep")
         sep1 = QFrame(); sep1.setFrameShape(QFrame.Shape.HLine); sep1.setObjectName("motorSep")
-        # HLine separators span sample-motor columns only (0–14); beam motors have their own
-        grid.addWidget(sep0, 1, 0, 1, 15)
-        grid.addWidget(sep1, 3, 0, 1, 15)
+        grid.addWidget(sep0, 1, 0, 1, sep_col)
+        grid.addWidget(sep1, 3, 0, 1, sep_col)
 
-        # Beam-motor HLine separator between Beam X and Beam Y
         sep_b = QFrame(); sep_b.setFrameShape(QFrame.Shape.HLine); sep_b.setObjectName("motorSep")
-        grid.addWidget(sep_b, 1, 16, 1, 13)
+        grid.addWidget(sep_b, 1, beam_col, 1, n)
 
-        # Right-side extras in column 14
-        # X row: ROI
         roi_w = QWidget()
         roi_h = QHBoxLayout(roi_w)
         roi_h.setContentsMargins(0, 0, 0, 0)
         roi_h.setSpacing(4)
-        grid.addWidget(roi_w, 0, 14)
+        grid.addWidget(roi_w, 0, extras_col)
 
         outer.addWidget(grid_w)
         return bar
@@ -1588,8 +1584,12 @@ class SampleStation(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("SampleStation")
+    # Each Qt release ships a different native Windows style; Fusion keeps the
+    # fixed-pixel layout identical across PCs and PyQt6 versions.
+    app.setStyle("Fusion")
     w = SampleStation()
-    w.resize(1500, 960)
+    avail = app.primaryScreen().availableGeometry()
+    w.resize(min(1500, avail.width()), min(960, avail.height()))
     w.show()
     sys.exit(app.exec())
 
