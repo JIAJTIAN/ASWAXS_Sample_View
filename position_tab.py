@@ -20,8 +20,11 @@ from PyQt6.QtGui import QKeySequence, QShortcut
 
 from position_models import POSITION_FIELDS, NUMERIC_FIELDS, ROLE_PRESETS, PositionRecord
 
+# Fields shown in the table — group/solvent_group are data-model only (used by reducer export)
+_TABLE_FIELDS = [f for f in POSITION_FIELDS if f not in ("group", "solvent_group")]
+
 _IDX_COL  = 0                                   # read-only "#" sequence column
-_ROLE_COL = POSITION_FIELDS.index("role") + 1  # shifted by the leading "#" column
+_ROLE_COL = _TABLE_FIELDS.index("role") + 1    # shifted by the leading "#" column
 _UNDO_LIMIT_LARGE = 5   # shallow undo history when list is large
 _LARGE_THRESHOLD  = 1000
 
@@ -234,8 +237,8 @@ class SamplePositionTab(QWidget):
         self.interp_normals_cb.toggled.connect(self._on_interp_overlay_toggled)
         row_bar.addWidget(self.interp_normals_cb)
 
-        self.save_interp_btn = QPushButton("Save CSV…")
-        self.save_interp_btn.setToolTip("Save interpolated positions to CSV (raw list unchanged)")
+        self.save_interp_btn = QPushButton("Export Interp CSV…")
+        self.save_interp_btn.setToolTip("Export spline-interpolated positions to CSV — does NOT modify or save the raw waypoints")
         self.save_interp_btn.clicked.connect(self._save_interp_to_file)
         row_bar.addWidget(self.save_interp_btn)
 
@@ -245,8 +248,8 @@ class SamplePositionTab(QWidget):
         # ── Splitter: table | map ───────────────────────────────────────
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        self.table = QTableWidget(0, 1 + len(POSITION_FIELDS))
-        self.table.setHorizontalHeaderLabels(["#"] + list(POSITION_FIELDS))
+        self.table = QTableWidget(0, 1 + len(_TABLE_FIELDS))
+        self.table.setHorizontalHeaderLabels(["#"] + list(_TABLE_FIELDS))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
@@ -284,7 +287,7 @@ class SamplePositionTab(QWidget):
     def set_axis_names(self, x_name: str, y_name: str, z_name: str):
         """Update display names for x/y/z columns (e.g. 's_x', 's_y', 's_z')."""
         self._axis_names = {"x": x_name, "y": y_name, "z": z_name}
-        labels = ["#"] + [self._axis_names.get(f, f) for f in POSITION_FIELDS]
+        labels = ["#"] + [self._axis_names.get(f, f) for f in _TABLE_FIELDS]
         self.table.setHorizontalHeaderLabels(labels)
 
     def positions(self) -> list:
@@ -470,7 +473,7 @@ class SamplePositionTab(QWidget):
             idx_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(r, 0, idx_item)
             # Columns 1+: position fields
-            for c, field in enumerate(POSITION_FIELDS):
+            for c, field in enumerate(_TABLE_FIELDS):
                 item = QTableWidgetItem(str(pos.get(field, "")))
                 self.table.setItem(r, c + 1, item)
         self.table.setUpdatesEnabled(True)
@@ -517,7 +520,7 @@ class SamplePositionTab(QWidget):
             return
         if row >= len(self._positions):
             return
-        field = POSITION_FIELDS[col - 1]  # offset by leading "#" column
+        field = _TABLE_FIELDS[col - 1]  # offset by leading "#" column
         val   = item.text()
         if field == "role":
             # Apply to all selected rows when multiple are highlighted
