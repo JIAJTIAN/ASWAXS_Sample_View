@@ -88,7 +88,7 @@ class SampleStation(QMainWindow):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ASWAXS Sample Station")
+        self.setWindowTitle("SampleStation")
 
         # Config
         self.cfg = self._load_config()
@@ -248,7 +248,7 @@ class SampleStation(QMainWindow):
 
     def _open_setup_dialog(self, focus_group: str | None = None):
         dlg = SetupDialog(self.cfg, self)
-        dlg.setWindowTitle("Setup — ASWAXS Sample Station")
+        dlg.setWindowTitle("Setup — SampleStation")
         if focus_group:
             dlg.scroll_to(focus_group)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -1587,6 +1587,7 @@ class SampleStation(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("SampleStation")
     w = SampleStation()
     w.resize(1500, 960)
     w.show()
