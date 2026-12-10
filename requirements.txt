@@ -1,0 +1,6 @@
+PyQt6
+pyqtgraph
+numpy
+pyepics
+opencv-python
+pcaspy
