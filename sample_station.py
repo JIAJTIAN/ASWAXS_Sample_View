@@ -75,6 +75,7 @@ from frame_decoder import _decode_frame
 from position_models import DEFAULT_CONFIG
 from position_io import normalize_positions, blank_position
 from motor_panel import MotorPanel
+from beam_ioc import BeamIOC
 from autofocus_worker import _AutofocusWorker
 from dialogs import SetupDialog, _CalibDialog
 from position_tab import SamplePositionTab
@@ -93,7 +94,6 @@ class SampleStation(QMainWindow):
         self.cfg = self._load_config()
 
         # Camera / calibration state
-        self._pending_add_timer: QTimer | None = None
         self._pending_add_coords: tuple | None = None
         self._pending_add_idx: int = -1
         self.cf            = 0.002450
@@ -114,6 +114,7 @@ class SampleStation(QMainWindow):
         self.beam_x        = 640
         self.beam_y        = 480
         self._beam_pos_set = False   # True once user explicitly marks the beam pixel
+        self._beam_ioc = BeamIOC()
         self._acquire_pv: PV | None = None
         self._pva_thread = None
         self._center_initialized = False
@@ -174,6 +175,7 @@ class SampleStation(QMainWindow):
         self.tabs.addTab(self._build_camera_tab(),    "Camera")
         self.tabs.addTab(self._build_positions_tab(), "Sample Positions")
         self.tabs.addTab(self._build_combined_tab(),  "Combined View")
+        self.tabs.setTabVisible(2, False)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         v.addWidget(self.tabs, 1)
         self._build_menu_bar()
@@ -465,6 +467,38 @@ class SampleStation(QMainWindow):
         roi_bar.addStretch()
         v.addLayout(roi_bar)
 
+        # Overlay controls row
+        ov_bar = QHBoxLayout()
+        ov_bar.setSpacing(6)
+        self._combined_show_labels_cb = QCheckBox("Labels")
+        self._combined_show_labels_cb.setChecked(True)
+        self._combined_show_labels_cb.toggled.connect(self._update_combined_overlay)
+        ov_bar.addWidget(self._combined_show_labels_cb)
+        self._combined_roi_only_cb = QCheckBox("ROI only")
+        self._combined_roi_only_cb.setChecked(True)
+        self._combined_roi_only_cb.setToolTip(
+            "Only show positions whose pixel location falls inside the plot ROI box.\n"
+            "Points outside are less accurate due to calibration limits."
+        )
+        self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
+        ov_bar.addWidget(self._combined_roi_only_cb)
+        ov_bar.addWidget(QLabel("Box size (px):"))
+        self._comb_roi_size_spin = QSpinBox()
+        self._comb_roi_size_spin.setRange(10, 9999)
+        _v0 = self._roi_vals
+        _default_box = max(_v0['SizeX'], _v0['SizeY'], 200)
+        self._comb_roi_size_spin.setValue(_default_box)
+        self._comb_roi_size_spin.setFixedWidth(70)
+        self._comb_roi_size_spin.valueChanged.connect(self._on_comb_roi_size_changed)
+        ov_bar.addWidget(self._comb_roi_size_spin)
+        self._comb_roi_center_btn = QPushButton("Center Box")
+        self._comb_roi_center_btn.setFixedWidth(80)
+        self._comb_roi_center_btn.setToolTip("Re-centre the plot ROI box on the camera ROI")
+        self._comb_roi_center_btn.clicked.connect(self._center_comb_plot_roi)
+        ov_bar.addWidget(self._comb_roi_center_btn)
+        ov_bar.addStretch()
+        v.addLayout(ov_bar)
+
         # Camera image + histogram
         self.gfx = pg.GraphicsLayoutWidget()
         self.view_box = self.gfx.addViewBox(row=0, col=0)
@@ -472,6 +506,26 @@ class SampleStation(QMainWindow):
         self.view_box.invertY(True)
         self.image_item = pg.ImageItem()
         self.view_box.addItem(self.image_item)
+
+        # Position overlay items — added to the camera view_box
+        self._comb_scatter   = pg.ScatterPlotItem()
+        self._comb_selection = pg.ScatterPlotItem()
+        _cx = _v0['MinX'] + _v0['SizeX'] / 2.0
+        _cy = _v0['MinY'] + _v0['SizeY'] / 2.0
+        _s  = float(_default_box)
+        self._comb_plot_roi = pg.RectROI(
+            [_cx - _s / 2, _cy - _s / 2], [_s, _s],
+            pen=pg.mkPen("#f59e0b", width=2),
+            handlePen=pg.mkPen("#f59e0b", width=2),
+            movable=False,
+        )
+        self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
+        self._comb_plot_roi.sigRegionChangeFinished.connect(self._snap_comb_roi_square)
+        self._comb_labels       = []
+        self._comb_roi_centered = False
+        for _item in (self._comb_scatter, self._comb_selection):
+            self.view_box.addItem(_item)
+        self.view_box.addItem(self._comb_plot_roi)
 
         self.hist_widget = pg.HistogramLUTWidget()
         self.hist_widget.setImageItem(self.image_item)
@@ -501,107 +555,47 @@ class SampleStation(QMainWindow):
 
     def _build_positions_tab(self) -> QWidget:
         self.pos_tab = SamplePositionTab(station=self)
+        self.pos_tab.positionsChanged.connect(self._invalidate_interp_cache)
         self.pos_tab.positionsChanged.connect(self._update_combined_overlay)
         return self.pos_tab
 
     def _build_combined_tab(self) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(4, 4, 4, 4)
-
-        # Toolbar
-        bar = QHBoxLayout()
-        bar.addWidget(QLabel("Combined View — camera image with position overlay"))
-        bar.addStretch()
-        self._combined_show_labels_cb = QCheckBox("Labels")
-        self._combined_show_labels_cb.setChecked(True)
-        self._combined_show_labels_cb.toggled.connect(self._update_combined_overlay)
-        bar.addWidget(self._combined_show_labels_cb)
-        self._combined_show_sequence_cb = QCheckBox("Sequence")
-        self._combined_show_sequence_cb.setChecked(True)
-        self._combined_show_sequence_cb.toggled.connect(self._update_combined_overlay)
-        bar.addWidget(self._combined_show_sequence_cb)
-        self._combined_roi_only_cb = QCheckBox("ROI only")
-        self._combined_roi_only_cb.setChecked(True)
-        self._combined_roi_only_cb.setToolTip(
-            "Only show positions whose pixel location falls inside the plot ROI box.\n"
-            "Points outside are less accurate due to calibration limits."
-        )
-        self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
-        bar.addWidget(self._combined_roi_only_cb)
-        bar.addWidget(QLabel("Box size (px):"))
-        self._comb_roi_size_spin = QSpinBox()
-        self._comb_roi_size_spin.setRange(10, 9999)
-        v0 = self._roi_vals
-        _default_box = max(v0['SizeX'], v0['SizeY'], 200)
-        self._comb_roi_size_spin.setValue(_default_box)
-        self._comb_roi_size_spin.setFixedWidth(70)
-        self._comb_roi_size_spin.valueChanged.connect(self._on_comb_roi_size_changed)
-        bar.addWidget(self._comb_roi_size_spin)
-        v.addLayout(bar)
-
-        # Image view — separate ViewBox so it doesn't share state with the Camera tab
-        self._comb_gfx = pg.GraphicsLayoutWidget()
-        self._comb_vb  = self._comb_gfx.addViewBox(row=0, col=0)
-        self._comb_vb.setAspectLocked(True)
-        self._comb_vb.invertY(True)
-        self._comb_image = pg.ImageItem()
-        self._comb_vb.addItem(self._comb_image)
-
-        # Overlay items (created once, updated in _update_combined_overlay)
-        self._comb_scatter   = pg.ScatterPlotItem()
-        self._comb_selection = pg.ScatterPlotItem()
-        self._comb_seq_outer = pg.PlotCurveItem(pen=pg.mkPen("#93c5fd", width=4))
-        self._comb_seq_inner = pg.PlotCurveItem(pen=pg.mkPen("#3b82f6", width=1.5))
-        # Square plot-ROI centred on the camera ROI — user can drag to reposition
-        cx = v0['MinX'] + v0['SizeX'] / 2.0
-        cy = v0['MinY'] + v0['SizeY'] / 2.0
-        s  = _default_box
-        self._comb_plot_roi = pg.RectROI(
-            [cx - s / 2, cy - s / 2], [s, s],
-            pen=pg.mkPen("#f59e0b", width=2),
-            handlePen=pg.mkPen("#f59e0b", width=2),
-        )
-        self._comb_plot_roi.sigRegionChanged.connect(self._update_combined_overlay)
-        # Snap to square whenever the user finishes resizing
-        self._comb_plot_roi.sigRegionChangeFinished.connect(self._snap_comb_roi_square)
-        self._comb_labels      = []   # pg.TextItem list, rebuilt on update
-        self._comb_last_dims   = (0, 0)   # (width, height) — set range only on change
-        self._comb_roi_centered = False   # centred on first tab open
-        for item in (self._comb_seq_outer, self._comb_seq_inner,
-                     self._comb_scatter, self._comb_selection):
-            self._comb_vb.addItem(item)
-        self._comb_vb.addItem(self._comb_plot_roi)
-
-        v.addWidget(self._comb_gfx, stretch=1)
-        return w
+        return QWidget()
 
     def _on_tab_changed(self, idx: int):
-        # Refresh combined view whenever the user switches to it
-        if self.tabs.tabText(idx) == "Combined View":
-            if not self._comb_roi_centered:
-                self._center_comb_plot_roi()
-                self._comb_roi_centered = True
+        if self.tabs.tabText(idx) == "Camera":
             self._update_combined_overlay()
 
     def _center_comb_plot_roi(self):
         """Centre the plot ROI square on the current camera ROI."""
-        v  = self._roi_vals
-        cx = v['MinX'] + v['SizeX'] / 2.0
-        cy = v['MinY'] + v['SizeY'] / 2.0
-        s  = float(self._comb_roi_size_spin.value())
-        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
-        self._comb_plot_roi.setSize([s, s])
+        if getattr(self, '_snapping_roi', False):
+            return
+        self._snapping_roi = True
+        try:
+            v  = self._roi_vals
+            cx = v['MinX'] + v['SizeX'] / 2.0
+            cy = v['MinY'] + v['SizeY'] / 2.0
+            s  = float(self._comb_roi_size_spin.value())
+            self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+            self._comb_plot_roi.setSize([s, s])
+        finally:
+            self._snapping_roi = False
 
     def _on_comb_roi_size_changed(self, size: int):
         """Spinbox changed — resize the plot ROI to a square keeping its current centre."""
-        pos  = self._comb_plot_roi.pos()
-        old  = self._comb_plot_roi.size()
-        cx   = pos.x() + old.x() / 2.0
-        cy   = pos.y() + old.y() / 2.0
-        s    = float(size)
-        self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
-        self._comb_plot_roi.setSize([s, s])
+        if getattr(self, '_snapping_roi', False):
+            return
+        self._snapping_roi = True
+        try:
+            pos  = self._comb_plot_roi.pos()
+            old  = self._comb_plot_roi.size()
+            cx   = pos.x() + old.x() / 2.0
+            cy   = pos.y() + old.y() / 2.0
+            s    = float(size)
+            self._comb_plot_roi.setPos([cx - s / 2, cy - s / 2])
+            self._comb_plot_roi.setSize([s, s])
+        finally:
+            self._snapping_roi = False
 
     def _snap_comb_roi_square(self):
         """After a drag-resize, snap the plot ROI back to a square (max side) and sync spinbox."""
@@ -623,25 +617,22 @@ class SampleStation(QMainWindow):
         finally:
             self._snapping_roi = False
 
+    def _invalidate_interp_cache(self, _=None):
+        if hasattr(self, 'pos_tab'):
+            self.pos_tab._cached_interp = None
+            self.pos_tab._on_interp_overlay_toggled()
+
     def _update_combined_overlay(self, _=None):
-        """Repaint the combined-view tab: copy latest frame + draw position overlay."""
-        # Copy latest frame into the combined image item
-        if self.image is not None:
-            self._comb_image.setImage(self.image, autoLevels=False,
-                                      levels=(0, 255))
-            dims = (self.image_width, self.image_height)
-            if dims != self._comb_last_dims:
-                self._comb_vb.setRange(
-                    xRange=(0, self.image_width),
-                    yRange=(0, self.image_height),
-                    padding=0,
-                )
-                self._comb_last_dims = dims
+        """Repaint position overlay on the camera image."""
+        # Centre the plot ROI once EPICS values have arrived
+        if not self._comb_roi_centered:
+            self._center_comb_plot_roi()
+            self._comb_roi_centered = True
 
         # Remove old text labels
         for lbl in self._comb_labels:
             try:
-                self._comb_vb.removeItem(lbl)
+                self.view_box.removeItem(lbl)
             except Exception:
                 pass
         self._comb_labels = []
@@ -653,8 +644,6 @@ class SampleStation(QMainWindow):
         if not positions or self.cf <= 0:
             self._comb_scatter.setData([], [])
             self._comb_selection.setData([], [])
-            self._comb_seq_outer.setData([], [])
-            self._comb_seq_inner.setData([], [])
             return
 
         ref_x, ref_y = self._beam_ref_pixel()
@@ -669,32 +658,41 @@ class SampleStation(QMainWindow):
         from position_models import ROLE_COLORS
         from PyQt6.QtGui import QColor as _QC
 
-        spots = []
-        px_xs, px_ys = [], []
-        for i, pos in enumerate(positions):
+        # Build per-position pixel coords; track which are inside the plot ROI
+        px_all: list[float] = []   # pixel x for every position (for selection ring)
+        py_all: list[float] = []   # pixel y for every position
+        visible: list[bool] = []   # True = inside plot ROI (or roi_only is off)
+
+        for pos in positions:
             px = ref_x + (float(pos.get("x", 0)) - mx_rbv) / self.cf
             py = ref_y + (float(pos.get("y", 0)) - my_rbv) / self.cf
-            px_xs.append(px)
-            px_ys.append(py)
-            if roi_only and not (roi_x0 <= px <= roi_x1 and roi_y0 <= py <= roi_y1):
+            px_all.append(px)
+            py_all.append(py)
+            visible.append(
+                not roi_only or (roi_x0 <= px <= roi_x1 and roi_y0 <= py <= roi_y1)
+            )
+
+        # Scatter dots — only visible positions
+        spots = []
+        for i, (px, py, vis) in enumerate(zip(px_all, py_all, visible)):
+            if not vis:
                 continue
-            role   = str(pos.get("role", "Sample") or "Sample")
-            hex_c  = ROLE_COLORS.get(role, "#888888")
-            qc     = _QC(hex_c)
+            role  = str(positions[i].get("role", "Sample") or "Sample")
+            hex_c = ROLE_COLORS.get(role, "#888888")
+            qc    = _QC(hex_c)
             spots.append({
                 'pos': (px, py), 'size': 10,
                 'brush': pg.mkBrush(qc),
                 'pen':   pg.mkPen(qc.darker(150), width=1),
                 'data':  i,
             })
-
         self._comb_scatter.setData(spots)
 
-        # Selected point highlight (show even if outside ROI)
+        # Selected point highlight (always shown even if outside ROI)
         sel_rows = self.pos_tab._selected_rows()
         if sel_rows:
-            sxs = [px_xs[r] for r in sel_rows if 0 <= r < len(px_xs)]
-            sys_ = [px_ys[r] for r in sel_rows if 0 <= r < len(px_ys)]
+            sxs  = [px_all[r] for r in sel_rows if 0 <= r < len(px_all)]
+            sys_ = [py_all[r] for r in sel_rows if 0 <= r < len(py_all)]
             self._comb_selection.setData(
                 x=sxs, y=sys_, size=20,
                 brush=pg.mkBrush(None),
@@ -703,23 +701,18 @@ class SampleStation(QMainWindow):
         else:
             self._comb_selection.setData([], [])
 
-        # Sequence line
-        if self._combined_show_sequence_cb.isChecked() and len(px_xs) > 1:
-            self._comb_seq_outer.setData(px_xs, px_ys)
-            self._comb_seq_inner.setData(px_xs, px_ys)
-        else:
-            self._comb_seq_outer.setData([], [])
-            self._comb_seq_inner.setData([], [])
-
-        # Labels
+        # Labels — only visible positions
         if self._combined_show_labels_cb.isChecked():
-            for i, pos in enumerate(positions):
-                name = str(pos.get("name", "")).strip()
+            for i, (px, py, vis) in enumerate(zip(px_all, py_all, visible)):
+                if not vis:
+                    continue
+                name = str(positions[i].get("name", "")).strip()
                 tag  = name if name else str(i + 1)
-                lbl = pg.TextItem(tag, color="#ffffff", anchor=(0, 1))
-                lbl.setPos(px_xs[i], px_ys[i])
-                self._comb_vb.addItem(lbl)
+                lbl  = pg.TextItem(tag, color="#ffffff", anchor=(0, 1))
+                lbl.setPos(px, py)
+                self.view_box.addItem(lbl)
                 self._comb_labels.append(lbl)
+
 
     # _build_setup_tab removed — setup is now SetupDialog (see dialogs.py)
 
@@ -965,6 +958,17 @@ class SampleStation(QMainWindow):
             color = "#d97706"   # amber — intermediate state
         self.cam_state_lbl.setStyleSheet(f"color: {color}; font-size: 8.5pt;")
 
+    def _show_gray(self, gray):
+        auto = self.auto_adjust_cb.isChecked()
+        if gray.dtype == np.uint8:
+            self.image_item.setImage(gray, autoLevels=auto,
+                                     levels=None if auto else (0, 255))
+        else:
+            # Raw counts: set levels on the first frame, then leave them to the
+            # histogram widget (or Auto Adjust).
+            self.image_item.setImage(
+                gray, autoLevels=auto or not self._center_initialized)
+
     @pyqtSlot(str, object)
     def _on_image_data(self, _pvname: str, value):
         now = time.monotonic()
@@ -976,9 +980,7 @@ class SampleStation(QMainWindow):
             h, w = gray.shape
             self.image        = gray
             self.image_height = h
-            auto = self.auto_adjust_cb.isChecked()
-            self.image_item.setImage(gray, autoLevels=auto,
-                                     levels=None if auto else (0, 255))
+            self._show_gray(gray)
             if not self._center_initialized:
                 self.view_box.autoRange()
                 self.image_cx = w // 2
@@ -991,7 +993,7 @@ class SampleStation(QMainWindow):
                 self.focus_lbl.setText(f"{fp:.3f}")
             else:
                 self.focus_lbl.setText("(cv2 N/A)")
-            if self.tabs.currentWidget() is self.tabs.widget(2):
+            if self.tabs.currentWidget() is self.tabs.widget(0):
                 self._update_combined_overlay()
         except Exception as e:
             print(f"[camera] {e}")
@@ -1005,14 +1007,7 @@ class SampleStation(QMainWindow):
         try:
             if arr.ndim == 2:
                 h, w = arr.shape
-                if arr.dtype != np.uint8:
-                    lo, hi = int(arr.min()), int(arr.max())
-                    if hi > lo:
-                        gray = ((arr.astype(np.float32) - lo) * (255.0 / (hi - lo))).astype(np.uint8)
-                    else:
-                        gray = np.zeros((h, w), dtype=np.uint8)
-                else:
-                    gray = arr
+                gray = arr
             elif arr.ndim == 3:
                 h, w = arr.shape[:2]
                 if CV2_AVAILABLE:
@@ -1024,9 +1019,7 @@ class SampleStation(QMainWindow):
             self.image        = gray
             self.image_width  = w
             self.image_height = h
-            auto = self.auto_adjust_cb.isChecked()
-            self.image_item.setImage(gray, autoLevels=auto,
-                                     levels=None if auto else (0, 255))
+            self._show_gray(gray)
             if not self._center_initialized:
                 self.view_box.autoRange()
                 self.image_cx = w // 2
@@ -1039,7 +1032,7 @@ class SampleStation(QMainWindow):
                 self.focus_lbl.setText(f"{fp:.3f}")
             else:
                 self.focus_lbl.setText("(cv2 N/A)")
-            if self.tabs.currentWidget() is self.tabs.widget(2):
+            if self.tabs.currentWidget() is self.tabs.widget(0):
                 self._update_combined_overlay()
         except Exception as e:
             print(f"[pva frame] {e}")
@@ -1308,44 +1301,28 @@ class SampleStation(QMainWindow):
             return
 
         if 0 <= x < self.image_width and 0 <= y < self.image_height:
-            v = self._roi_vals
             ref_x, ref_y = self._beam_ref_pixel()
             motor_x = self.x_motor.get_rbv() + self.cf * (x - ref_x)
             motor_y = self.y_motor.get_rbv() + self.cf * (y - ref_y)
 
-            if not event._double and self.auto_add_cb.isChecked():
-                # Capture insertion point NOW (before selection can change).
-                # Defer the actual insert by one double-click interval so a
-                # following double-click cancels it instead of adding a phantom.
-                if self._pending_add_timer is not None:
-                    self._pending_add_timer.stop()
-                    self._pending_add_timer = None
-                z = self.z_motor.get_sp() if hasattr(self.z_motor, 'get_sp') else 0.0
-                self._pending_add_coords = (round(motor_x, 4), round(motor_y, 4), round(z, 4))
-                if hasattr(self, 'pos_tab'):
-                    rows = self.pos_tab._selected_rows()
-                    self._pending_add_idx = rows[-1] + 1 if rows else len(self.pos_tab._positions)
-                else:
-                    self._pending_add_idx = 0
-                t = QTimer(self)
-                t.setSingleShot(True)
-                t.setInterval(QApplication.doubleClickInterval())
-                t.timeout.connect(self._commit_pending_add)
-                t.start()
-                self._pending_add_timer = t
-
-            elif event._double and self.click_move_cb.isChecked():
-                # Cancel pending add — this was the second click of a double-click
-                if self._pending_add_timer is not None:
-                    self._pending_add_timer.stop()
-                    self._pending_add_timer = None
-                    self._pending_add_coords = None
-                self.x_motor.move_to(motor_x)
-                self.y_motor.move_to(motor_y)
+            if event._double:
+                if self.auto_add_cb.isChecked():
+                    z = self.z_motor.get_sp() if hasattr(self.z_motor, 'get_sp') else 0.0
+                    self._pending_add_coords = (round(motor_x, 4), round(motor_y, 4), round(z, 4))
+                    if hasattr(self, 'pos_tab'):
+                        rows = self.pos_tab._selected_rows()
+                        self._pending_add_idx = rows[-1] + 1 if rows else len(self.pos_tab._positions)
+                    else:
+                        self._pending_add_idx = 0
+                    self._commit_pending_add()
+                if self.click_move_cb.isChecked():
+                    self.x_motor.move_to(motor_x)
+                    self.y_motor.move_to(motor_y)
 
         if self.select_beam_cb.isChecked():
             self.beam_x, self.beam_y = x, y
             self._beam_pos_set = True
+            self._beam_ioc.set_beam(self.beam_x, self.beam_y)
             self._update_beam_label()
             self._beam_x_curve.setData(x=[x, x],         y=[y - 10, y + 10])
             self._beam_y_curve.setData(x=[x - 10, x + 10], y=[y, y])
@@ -1371,6 +1348,8 @@ class SampleStation(QMainWindow):
                         self._beam_pos_set = True
         except Exception:
             pass
+        if self._beam_pos_set:
+            self._beam_ioc.set_beam(self.beam_x, self.beam_y)
         self.cf_edit.setText(f"{self.cf:.6f}")
 
     def cfChanged(self):
@@ -1395,8 +1374,7 @@ class SampleStation(QMainWindow):
             QMessageBox.warning(self, "File Error", f"Could not save calibration:\n{e}")
 
     def _commit_pending_add(self):
-        """Called by the debounce timer — actually insert the deferred position."""
-        self._pending_add_timer = None
+        """Insert the pending position into the list."""
         coords = self._pending_add_coords
         idx    = self._pending_add_idx
         self._pending_add_coords = None
@@ -1467,9 +1445,22 @@ class SampleStation(QMainWindow):
 
     @pyqtSlot()
     def _on_roi_spin_changed(self):
-        x = self.roi_x_spin.value()
-        y = self.roi_y_spin.value()
-        s = self.roi_size_spin.value()
+        new_s = self.roi_size_spin.value()
+        old_s = self._roi_vals.get('SizeX', new_s)
+        if new_s != old_s:
+            # Size changed — keep center fixed, recompute MinX/MinY
+            cx = self._roi_vals['MinX'] + old_s / 2.0
+            cy = self._roi_vals['MinY'] + old_s / 2.0
+            x = max(0, int(round(cx - new_s / 2.0)))
+            y = max(0, int(round(cy - new_s / 2.0)))
+            for spin, val in ((self.roi_x_spin, x), (self.roi_y_spin, y)):
+                spin.blockSignals(True)
+                spin.setValue(val)
+                spin.blockSignals(False)
+        else:
+            x = self.roi_x_spin.value()
+            y = self.roi_y_spin.value()
+        s = new_s
         self._roi_vals.update({'MinX': x, 'MinY': y, 'SizeX': s, 'SizeY': s})
         self._update_roi_rect()
         if not EPICS_AVAILABLE:

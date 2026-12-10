@@ -37,17 +37,10 @@ def _decode_frame(raw_value, width: int, height: int = 0):
     if arr.dtype in (np.uint16, np.int16) and arr.size % width == 0:
         h = arr.size // width
         gray16 = arr.reshape((h, width)).astype(np.uint16)
-        mn, mx = int(gray16.min()), int(gray16.max())
-        if mx > mn:
-            gray = np.clip((gray16.astype(np.float32) - mn) * (255.0 / (mx - mn)),
-                           0, 255).astype(np.uint8)
-        else:
-            gray = np.zeros((h, width), dtype=np.uint8)
-        if CV2_AVAILABLE:
-            rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
-        else:
-            rgb = np.stack([gray, gray, gray], axis=-1)
-        return rgb, gray
+        # No scaling: gray is the raw uint16 counts. Display levels are set by the viewer.
+        gray8 = (gray16 >> 8).astype(np.uint8)
+        rgb = np.stack([gray8, gray8, gray8], axis=-1)
+        return rgb, gray16
 
     # ── Byte-level detection (matches sample_view.py dtype=np.uint8 approach)
     raw = arr.ravel().view(np.uint8)

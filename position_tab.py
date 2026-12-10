@@ -49,7 +49,7 @@ from position_io import (
 )
 from position_map_widget import PositionMapWidget
 from position_rack_builder import RackBuilderDialog
-from spline_interpolator import catmull_rom_resample
+from spline_interpolator import catmull_rom_resample, catmull_rom_dense_path
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _RECENT_FILE = os.path.join(_DIR, "recent_positions.json")
@@ -68,8 +68,9 @@ class SamplePositionTab(QWidget):
         self._pending_role_rows: list[int] = []
         self._undo_stack: list  = []   # snapshots of _positions before each mutation
         self._redo_stack: list  = []
-        self._drag_source_row: int = -1  # row captured on mouse-press for manual drag
-        self._axis_names: dict = {"x": "x", "y": "y", "z": "z"}  # display names for x/y/z cols
+        self._drag_source_row: int = -1
+        self._axis_names: dict = {"x": "x", "y": "y", "z": "z"}
+        self._cached_interp: list | None = None   # non-destructive overlay cache
         self._recent_files: list[str] = self._load_recent_files()
         self._build_ui()
         self._setup_undo_shortcuts()
@@ -81,6 +82,8 @@ class SamplePositionTab(QWidget):
 
     def _push_undo(self):
         """Save current positions to undo stack before a mutation. Clears redo stack."""
+        self._cached_interp = None
+        self._on_interp_overlay_toggled()   # redraw overlay with new positions
         snapshot = copy.deepcopy(self._positions)
         # skip if nothing changed since last snapshot
         if self._undo_stack and self._undo_stack[-1] == snapshot:
@@ -213,14 +216,28 @@ class SamplePositionTab(QWidget):
         sep3.setObjectName("toolSep"); row_bar.addWidget(sep3)
 
         row_bar.addWidget(QLabel("Spacing (mm):"))
-        self.interp_edit = QLineEdit("1.0")
-        self.interp_edit.setFixedWidth(55)
+        self.interp_edit = QDoubleSpinBox()
+        self.interp_edit.setRange(0.001, 100.0)
+        self.interp_edit.setValue(1.0)
+        self.interp_edit.setDecimals(3)
+        self.interp_edit.setFixedWidth(75)
+        self.interp_edit.valueChanged.connect(self._on_spacing_changed)
         row_bar.addWidget(self.interp_edit)
 
-        self.interp_btn = QPushButton("⚙ Interpolate")
-        self.interp_btn.setObjectName("actionBtn")
-        self.interp_btn.clicked.connect(self._run_interpolate)
-        row_bar.addWidget(self.interp_btn)
+        self.interp_overlay_cb = QCheckBox("Show overlay")
+        self.interp_overlay_cb.setChecked(False)
+        self.interp_overlay_cb.toggled.connect(self._on_interp_overlay_toggled)
+        row_bar.addWidget(self.interp_overlay_cb)
+
+        self.interp_normals_cb = QCheckBox("Normals")
+        self.interp_normals_cb.setChecked(True)
+        self.interp_normals_cb.toggled.connect(self._on_interp_overlay_toggled)
+        row_bar.addWidget(self.interp_normals_cb)
+
+        self.save_interp_btn = QPushButton("Save CSV…")
+        self.save_interp_btn.setToolTip("Save interpolated positions to CSV (raw list unchanged)")
+        self.save_interp_btn.clicked.connect(self._save_interp_to_file)
+        row_bar.addWidget(self.save_interp_btn)
 
         row_bar.addStretch()
         main.addLayout(row_bar)
@@ -375,51 +392,70 @@ class SamplePositionTab(QWidget):
         self.set_positions(self._positions)
         self._select_row(idx)
 
-    # ── Path interpolation ─────────────────────────────────────────────────
+    # ── Interpolation overlay (non-destructive preview) ────────────────────
 
-    def _run_interpolate(self):
+    def _interp_overlay_cache(self) -> tuple[list, list] | tuple[None, None]:
+        """Compute and cache (dot_positions, dense_curve); return (None, None) on failure."""
         if not self._positions:
-            QMessageBox.warning(self, "Interpolate", "Add at least 2 positions first.")
-            return
-        try:
-            spacing = float(self.interp_edit.text())
-            if spacing <= 0:
-                raise ValueError
-        except ValueError:
-            QMessageBox.warning(self, "Interpolate", "Enter a positive number for spacing.")
-            return
+            return None, None
+        spacing = self.interp_edit.value()
+        if spacing <= 0:
+            return None, None
+        if not hasattr(self, '_cached_interp') or self._cached_interp is None:
+            try:
+                dots  = catmull_rom_resample(self._positions, spacing)
+                curve = catmull_rom_dense_path(self._positions)
+                self._cached_interp = (dots, curve)
+            except Exception:
+                self._cached_interp = None
+        if self._cached_interp is None:
+            return None, None
+        return self._cached_interp
 
-        try:
-            result = catmull_rom_resample(self._positions, spacing)
-        except Exception as e:
-            QMessageBox.critical(self, "Interpolate Error", str(e))
-            return
+    def _on_spacing_changed(self):
+        self._cached_interp = None
+        self._on_interp_overlay_toggled()
 
+    def _on_interp_overlay_toggled(self, _=None):
+        if self.interp_overlay_cb.isChecked():
+            dots, curve = self._interp_overlay_cache()
+            self.map_widget.set_interpolated_path(
+                dots, curve=curve, show_normals=self.interp_normals_cb.isChecked()
+            )
+        else:
+            self.map_widget.set_interpolated_path(None)
+
+    def _save_interp_to_file(self):
+        if not self._positions:
+            QMessageBox.warning(self, "No positions", "Add positions first.")
+            return
+        result, _ = self._interp_overlay_cache()
         if not result:
-            QMessageBox.warning(self, "Interpolate", "No points generated.")
+            QMessageBox.warning(self, "No data", "Could not compute interpolated path.")
             return
-
-        self._apply_interpolation_result(result)
-
-    def _apply_interpolation_result(self, result):
-        reply = QMessageBox.question(
-            self, "Interpolation Result",
-            f"Generated {len(result)} interpolated points.\n"
-            "Replace the current list?",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Ok,
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Interpolated Positions", "",
+            "CSV (*.csv);;JSON (*.json)",
         )
-        if reply != QMessageBox.StandardButton.Ok:
+        if not path:
             return
-        self._push_undo()
-        interp = [
-            PositionRecord(
-                x=float(r.get("x", 0)), y=float(r.get("y", 0)), z=float(r.get("z", 0)),
-                role="Interpolated", layout="blender_interpolated",
-            ).to_dict()
-            for r in result
-        ]
-        self.set_positions(interp)
+        try:
+            if path.endswith(".json"):
+                import json as _json
+                with open(path, "w") as f:
+                    _json.dump(result, f, indent=2)
+            else:
+                xn = self._axis_names.get("x", "x")
+                yn = self._axis_names.get("y", "y")
+                zn = self._axis_names.get("z", "z")
+                with open(path, "w") as f:
+                    f.write(f"{xn},{yn},{zn},nx,ny,role,name\n")
+                    for p in result:
+                        f.write(f"{p.get('x',0)},{p.get('y',0)},{p.get('z',0)},"
+                                f"{p.get('nx',0)},{p.get('ny',0)},"
+                                f"{p.get('role','Sample')},{p.get('name','')}\n")
+        except Exception as e:
+            QMessageBox.warning(self, "Save Error", str(e))
 
     # ── Table management ───────────────────────────────────────────────────
 

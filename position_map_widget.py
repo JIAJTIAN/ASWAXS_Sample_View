@@ -65,6 +65,7 @@ class PositionMapWidget(QWidget):
     pointAddRequested  = pyqtSignal(float, float)
     moveRequested      = pyqtSignal(int)   # emitted on right-click → Move to Position
     deleteRequested    = pyqtSignal()       # Delete key pressed while map has focus
+    interpPointSelected = pyqtSignal(dict)  # clicked interpolated point {x,y,z,...}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -74,6 +75,8 @@ class PositionMapWidget(QWidget):
         self._show_arrows      = False
         self._show_names       = True
         self._add_points_enabled = False
+        self._interp_positions: list = []          # cached interp list
+        self._interp_selected_idx: int = -1        # last clicked interp point index
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -100,6 +103,22 @@ class PositionMapWidget(QWidget):
         self._arrow_items     = []
         self._scatter_items   = []
         self._selection_item  = None
+        # Interpolated path overlay — zValue 20 keeps them above raw scatter (z=0)
+        self._interp_curve   = pg.PlotCurveItem(pen=pg.mkPen("#16a34a", width=1.5))
+        self._interp_normals = pg.PlotCurveItem(pen=pg.mkPen("#ef4444", width=1.2))
+        self._interp_dots    = pg.ScatterPlotItem(
+            size=9, brush=pg.mkBrush("#f97316"), pen=pg.mkPen("#c2410c", width=1),
+        )
+        self._interp_sel_dot = pg.ScatterPlotItem(
+            size=16, brush=pg.mkBrush(None), pen=pg.mkPen("#facc15", width=2), symbol='o',
+        )
+        self._interp_dots.sigClicked.connect(self._on_interp_clicked)
+        for z, _it in enumerate(
+            (self._interp_curve, self._interp_normals, self._interp_dots, self._interp_sel_dot),
+            start=20,
+        ):
+            _it.setZValue(z)
+            self.plot.addItem(_it)
 
     def set_positions(self, positions):
         self._positions = list(positions)
@@ -129,6 +148,56 @@ class PositionMapWidget(QWidget):
             self.plot.setCursor(Qt.CursorShape.CrossCursor)
         else:
             self.plot.unsetCursor()
+
+    def set_interpolated_path(self, positions: list | None,
+                              curve: list | None = None,
+                              show_normals: bool = True):
+        """Draw (or clear) the interpolated path overlay on the position map.
+        positions — coarse resampled dots (clickable).
+        curve     — high-res spline points for the line; falls back to positions."""
+        self._interp_positions = list(positions) if positions else []
+        self._interp_selected_idx = -1
+        self._interp_sel_dot.setData([], [])
+        if not positions:
+            self._interp_curve.setData([], [])
+            self._interp_normals.setData([], [])
+            self._interp_dots.setData([], [])
+            return
+        # Draw the smooth centerline from the dense curve (or fall back to dots)
+        curve_pts = curve if curve else positions
+        cxs = [p.get('x', 0) for p in curve_pts]
+        cys = [p.get('y', 0) for p in curve_pts]
+        self._interp_curve.setData(cxs, cys, connect='finite')
+        xs = [p.get('x', 0) for p in positions]
+        ys = [p.get('y', 0) for p in positions]
+        self._interp_dots.setData(
+            x=xs, y=ys,
+            data=list(range(len(positions))),
+        )
+        if show_normals and len(positions) >= 2:
+            tick = 0.15   # half-tick in mm
+            # Use precomputed nx/ny from spline tangent (already stored in each dict)
+            seg_xs: list[float] = []
+            seg_ys: list[float] = []
+            for p, x, y in zip(positions, xs, ys):
+                nx = p.get('nx', 0.0)
+                ny = p.get('ny', 1.0)
+                seg_xs += [x - tick * nx, x + tick * nx, float('nan')]
+                seg_ys += [y - tick * ny, y + tick * ny, float('nan')]
+            self._interp_normals.setData(seg_xs, seg_ys, connect='finite')
+        else:
+            self._interp_normals.setData([], [])
+
+    def _on_interp_clicked(self, _scatter, points, _ev=None):
+        if not points:
+            return
+        idx = points[0].data()
+        if idx is None or not (0 <= idx < len(self._interp_positions)):
+            return
+        self._interp_selected_idx = idx
+        pos = self._interp_positions[idx]
+        self._interp_sel_dot.setData(x=[pos.get('x', 0)], y=[pos.get('y', 0)])
+        self.interpPointSelected.emit(dict(pos))
 
     def _redraw(self):
         for item in self._scatter_items + self._label_items + self._arrow_items:
