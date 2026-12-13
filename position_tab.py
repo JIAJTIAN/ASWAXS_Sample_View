@@ -181,19 +181,22 @@ class SamplePositionTab(QWidget):
         assign_btn.clicked.connect(self._assign_role)
         edit_bar.addWidget(assign_btn)
 
-        sep_e = QFrame(); sep_e.setFrameShape(QFrame.Shape.VLine)
-        sep_e.setObjectName("toolSep"); edit_bar.addWidget(sep_e)
-        edit_bar.addWidget(QLabel("Template:"))
+        edit_bar.addStretch()
+        main.addLayout(edit_bar)
+
+        tmpl_bar = QHBoxLayout()
+        tmpl_bar.setSpacing(4)
+        tmpl_bar.addWidget(QLabel("Template:"))
         self.template_combo = QComboBox()
         self.template_combo.addItems(["Freeform", "Capillary Linear", "Rack Builder", "Chip", "Grid Scan"])
-        edit_bar.addWidget(self.template_combo)
+        tmpl_bar.addWidget(self.template_combo)
 
         apply_tmpl_btn = QPushButton("Apply")
         apply_tmpl_btn.clicked.connect(self._apply_template)
-        edit_bar.addWidget(apply_tmpl_btn)
+        tmpl_bar.addWidget(apply_tmpl_btn)
 
-        edit_bar.addStretch()
-        main.addLayout(edit_bar)
+        tmpl_bar.addStretch()
+        main.addLayout(tmpl_bar)
 
         # ── Splitter: table above, map (with its options) below ─────────
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -259,7 +262,7 @@ class SamplePositionTab(QWidget):
         mb.addLayout(view_bar)
         path_bar = QHBoxLayout()
         path_bar.setSpacing(4)
-        path_bar.addWidget(QLabel("Path spacing (mm):"))
+        path_bar.addWidget(QLabel("Spacing (mm):"))
         self.interp_edit = QDoubleSpinBox()
         self.interp_edit.setRange(0.001, 100.0)
         self.interp_edit.setValue(1.0)
@@ -278,8 +281,8 @@ class SamplePositionTab(QWidget):
         self.interp_normals_cb.toggled.connect(self._on_interp_overlay_toggled)
         path_bar.addWidget(self.interp_normals_cb)
 
-        self.save_interp_btn = QPushButton("Export Path CSV…")
-        self.save_interp_btn.setToolTip("Export spline-interpolated positions to CSV — does NOT modify or save the raw waypoints")
+        self.save_interp_btn = QPushButton("Export…")
+        self.save_interp_btn.setToolTip("Export the interpolated path to CSV/JSON — does NOT modify or save the raw waypoints")
         self.save_interp_btn.clicked.connect(self._save_interp_to_file)
         path_bar.addWidget(self.save_interp_btn)
 

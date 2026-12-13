@@ -176,6 +176,7 @@ class SampleStation(QMainWindow):
         v.addWidget(self._build_motor_bar())
         camera = self._build_camera_tab()
         positions = QGroupBox("Sample Positions")
+        self._positions_panel = positions
         pl = QVBoxLayout(positions)
         pl.setContentsMargins(4, 4, 4, 4)
         pl.addWidget(self._build_positions_tab())
@@ -185,10 +186,15 @@ class SampleStation(QMainWindow):
         main_split.setStretchFactor(0, 0)
         main_split.setStretchFactor(1, 1)
         main_split.setCollapsible(1, False)
-        main_split.setSizes([470, 1030])
+        main_split.setSizes([360, 1140])
         v.addWidget(main_split, 1)
         self._build_menu_bar()
         self._connect_signals()
+        self.show_list_btn.toggled.connect(self._positions_panel.setVisible)
+        self.show_settings_btn.toggled.connect(self._inspector.setVisible)
+        QShortcut(QKeySequence("Ctrl+1"), self).activated.connect(self.show_list_btn.toggle)
+        QShortcut(QKeySequence("Ctrl+2"), self).activated.connect(self.show_settings_btn.toggle)
+        QShortcut(QKeySequence("Ctrl+0"), self).activated.connect(self._fit_view)
 
     def _build_menu_bar(self):
         mb = self.menuBar()
@@ -391,6 +397,23 @@ class SampleStation(QMainWindow):
         for _fw in (self.focus_lbl, self.autofocus_btn, self.af_cancel_btn):
             _fw.setVisible(False)
         cmd.addStretch()
+
+        # View controls: give the image as much room as possible for accurate clicks.
+        self.fit_view_btn = QPushButton("Fit View")
+        self.fit_view_btn.setToolTip("Zoom the image to fill the view (Ctrl+0).\n"
+                                     "Mouse wheel zooms, drag pans.")
+        self.fit_view_btn.clicked.connect(self._fit_view)
+        cmd.addWidget(self.fit_view_btn)
+        self.show_list_btn = QPushButton("List")
+        self.show_list_btn.setCheckable(True)
+        self.show_list_btn.setChecked(True)
+        self.show_list_btn.setToolTip("Show/hide the Sample Positions panel (Ctrl+1)")
+        cmd.addWidget(self.show_list_btn)
+        self.show_settings_btn = QPushButton("Settings")
+        self.show_settings_btn.setCheckable(True)
+        self.show_settings_btn.setChecked(True)
+        self.show_settings_btn.setToolTip("Show/hide the settings panel (Ctrl+2)")
+        cmd.addWidget(self.show_settings_btn)
         v.addLayout(cmd)
 
         # ── Inspector widgets (created before the image: overlay setup reads them) ──
@@ -501,7 +524,8 @@ class SampleStation(QMainWindow):
         cam_row = QHBoxLayout()
         cam_row.setSpacing(6)
         cam_row.addWidget(self.gfx, 1)
-        cam_row.addWidget(self._build_inspector(), 0)
+        self._inspector = self._build_inspector()
+        cam_row.addWidget(self._inspector, 0)
         v.addLayout(cam_row, stretch=1)
 
         # ── Status line: read-outs only ──────────────────────────────────────
@@ -579,7 +603,7 @@ class SampleStation(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(250)
+        scroll.setFixedWidth(230)
         return scroll
 
     def _build_positions_tab(self) -> QWidget:
@@ -979,6 +1003,9 @@ class SampleStation(QMainWindow):
             color = "#d97706"   # amber — intermediate state
         self.cam_state_lbl.setStyleSheet(f"color: {color}; font-size: 8.5pt;")
 
+    def _fit_view(self):
+        self.view_box.autoRange(items=[self.image_item], padding=0)
+
     def _clip_pct(self) -> float:
         return float(self.clip_combo.currentText().rstrip("%"))
 
@@ -1041,7 +1068,7 @@ class SampleStation(QMainWindow):
             self.image_height = h
             self._show_gray(gray)
             if not self._center_initialized:
-                self.view_box.autoRange()
+                self._fit_view()
                 self.image_cx = w // 2
                 self.image_cy = h // 2
                 self._center_x_line.setValue(w / 2)
@@ -1079,7 +1106,7 @@ class SampleStation(QMainWindow):
             self.image_height = h
             self._show_gray(gray)
             if not self._center_initialized:
-                self.view_box.autoRange()
+                self._fit_view()
                 self.image_cx = w // 2
                 self.image_cy = h // 2
                 self._center_x_line.setValue(w / 2)
@@ -1651,7 +1678,7 @@ def main():
     w = SampleStation()
     avail = app.primaryScreen().availableGeometry()
     w.resize(min(1500, avail.width()), min(960, avail.height()))
-    w.show()
+    w.showMaximized()
     sys.exit(app.exec())
 
 
