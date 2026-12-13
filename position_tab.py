@@ -137,7 +137,7 @@ class SamplePositionTab(QWidget):
         self._refresh_recent_menu()
         file_menu.addSeparator()
         file_menu.addAction("Save",                self._save)
-        file_menu.addAction("Save As…",            self._save_as)
+        file_menu.addAction("Save As… (all rows)", self._save_as)
         file_menu.addAction("Save Selected As…",   self._save_selected_as)
         file_menu.addAction("Save As… (Split CSV)", self._save_as_split)
         file_menu.addSeparator()
