@@ -121,7 +121,7 @@ class SamplePositionTab(QWidget):
         main.setContentsMargins(4, 4, 4, 4)
         main.setSpacing(4)
 
-        # ── Top toolbar (file + capture + template + view) ──────────────
+        # ── Row 1: file + list actions ──────────────────────────────────
         top = QHBoxLayout()
         top.setSpacing(4)
 
@@ -150,104 +150,53 @@ class SamplePositionTab(QWidget):
         sep0 = QFrame(); sep0.setFrameShape(QFrame.Shape.VLine)
         sep0.setObjectName("toolSep"); top.addWidget(sep0)
 
-        self.capture_btn = QPushButton("📍 Capture from Stage")
-        self.capture_btn.setObjectName("captureBtn")
-        self.capture_btn.setToolTip("Read current motor positions and add entry")
+        self.capture_btn = QPushButton("Capture Stage")
+        self.capture_btn.setObjectName("actionBtn")
+        self.capture_btn.setToolTip("Add the current motor position to the list (after the selected row)")
         self.capture_btn.clicked.connect(self._capture_from_stage)
         top.addWidget(self.capture_btn)
 
-        sep1 = QFrame(); sep1.setFrameShape(QFrame.Shape.VLine)
-        sep1.setObjectName("toolSep"); top.addWidget(sep1)
+        add_btn = QPushButton("＋ Blank Row")
+        add_btn.setObjectName("greenBtn")
+        add_btn.clicked.connect(self._add_row)
+        top.addWidget(add_btn)
 
-        top.addWidget(QLabel("Template:"))
-        self.template_combo = QComboBox()
-        self.template_combo.addItems(["Freeform", "Capillary Linear", "Rack Builder", "Chip", "Grid Scan"])
-        top.addWidget(self.template_combo)
-
-        apply_tmpl_btn = QPushButton("Apply")
-        apply_tmpl_btn.clicked.connect(self._apply_template)
-        top.addWidget(apply_tmpl_btn)
-
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.VLine)
-        sep2.setObjectName("toolSep"); top.addWidget(sep2)
-
-        self.show_arrows_cb = QCheckBox("Arrows")
-        self.show_arrows_cb.setChecked(False)
-        self.show_arrows_cb.toggled.connect(
-            lambda v: self.map_widget.set_sequence_arrows_visible(v))
-        top.addWidget(self.show_arrows_cb)
-
-        self.show_names_cb = QCheckBox("Names")
-        self.show_names_cb.setChecked(True)
-        self.show_names_cb.toggled.connect(
-            lambda v: self.map_widget.set_names_visible(v))
-        top.addWidget(self.show_names_cb)
-
-        self.click_add_cb = QCheckBox("Click-add")
-        self.click_add_cb.setChecked(False)
-        self.click_add_cb.toggled.connect(
-            lambda v: self.map_widget.set_add_points_enabled(v))
-        top.addWidget(self.click_add_cb)
+        del_btn = QPushButton("Delete")
+        del_btn.setObjectName("redBtn")
+        del_btn.clicked.connect(self._delete_selected)
+        top.addWidget(del_btn)
 
         top.addStretch()
         main.addLayout(top)
 
-        # ── Row management bar ──────────────────────────────────────────
-        row_bar = QHBoxLayout()
-        row_bar.setSpacing(4)
-
-        add_btn = QPushButton("＋ Add")
-        add_btn.setObjectName("greenBtn")
-        add_btn.clicked.connect(self._add_row)
-        row_bar.addWidget(add_btn)
-
-        del_btn = QPushButton("－ Delete")
-        del_btn.setObjectName("redBtn")
-        del_btn.clicked.connect(self._delete_selected)
-        row_bar.addWidget(del_btn)
-
-        row_bar.addSpacing(8)
-        row_bar.addWidget(QLabel("Selected role:"))
+        # ── Row 2: edit selected rows / generate from template ──────────
+        edit_bar = QHBoxLayout()
+        edit_bar.setSpacing(4)
+        edit_bar.addWidget(QLabel("Role:"))
         self.bulk_role_combo = QComboBox()
         self.bulk_role_combo.addItems(ROLE_PRESETS)
-        row_bar.addWidget(self.bulk_role_combo)
+        edit_bar.addWidget(self.bulk_role_combo)
 
         assign_btn = QPushButton("Assign")
         assign_btn.clicked.connect(self._assign_role)
-        row_bar.addWidget(assign_btn)
+        edit_bar.addWidget(assign_btn)
 
-        sep3 = QFrame(); sep3.setFrameShape(QFrame.Shape.VLine)
-        sep3.setObjectName("toolSep"); row_bar.addWidget(sep3)
+        sep_e = QFrame(); sep_e.setFrameShape(QFrame.Shape.VLine)
+        sep_e.setObjectName("toolSep"); edit_bar.addWidget(sep_e)
+        edit_bar.addWidget(QLabel("Template:"))
+        self.template_combo = QComboBox()
+        self.template_combo.addItems(["Freeform", "Capillary Linear", "Rack Builder", "Chip", "Grid Scan"])
+        edit_bar.addWidget(self.template_combo)
 
-        row_bar.addWidget(QLabel("Spacing (mm):"))
-        self.interp_edit = QDoubleSpinBox()
-        self.interp_edit.setRange(0.001, 100.0)
-        self.interp_edit.setValue(1.0)
-        self.interp_edit.setDecimals(3)
-        self.interp_edit.setFixedWidth(75)
-        self.interp_edit.valueChanged.connect(self._on_spacing_changed)
-        row_bar.addWidget(self.interp_edit)
+        apply_tmpl_btn = QPushButton("Apply")
+        apply_tmpl_btn.clicked.connect(self._apply_template)
+        edit_bar.addWidget(apply_tmpl_btn)
 
-        self.interp_overlay_cb = QCheckBox("Show overlay")
-        self.interp_overlay_cb.setChecked(False)
-        self.interp_overlay_cb.toggled.connect(self._on_interp_overlay_toggled)
-        row_bar.addWidget(self.interp_overlay_cb)
+        edit_bar.addStretch()
+        main.addLayout(edit_bar)
 
-        self.interp_normals_cb = QCheckBox("Normals")
-        self.interp_normals_cb.setChecked(True)
-        self.interp_normals_cb.toggled.connect(self._on_interp_overlay_toggled)
-        row_bar.addWidget(self.interp_normals_cb)
-
-        self.save_interp_btn = QPushButton("Export Interp CSV…")
-        self.save_interp_btn.setToolTip("Export spline-interpolated positions to CSV — does NOT modify or save the raw waypoints")
-        self.save_interp_btn.clicked.connect(self._save_interp_to_file)
-        row_bar.addWidget(self.save_interp_btn)
-
-        row_bar.addStretch()
-        main.addLayout(row_bar)
-
-        # ── Splitter: table | map ───────────────────────────────────────
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        # ── Splitter: table above, map (with its options) below ─────────
+        splitter = QSplitter(Qt.Orientation.Vertical)
 
         self.table = QTableWidget(0, 1 + len(_TABLE_FIELDS))
         self.table.setHorizontalHeaderLabels(["#"] + list(_TABLE_FIELDS))
@@ -263,6 +212,10 @@ class SamplePositionTab(QWidget):
         self.table.setDragDropOverwriteMode(False)
         self.table.viewport().installEventFilter(self)  # captures source row + handles Drop
         self.table.setColumnWidth(_IDX_COL, 36)
+        # Compact widths so every column fits the side panel without scrolling.
+        _widths = {"name": 90, "x": 64, "y": 64, "z": 64, "role": 78, "layout": 70}
+        for _f, _w in _widths.items():
+            self.table.setColumnWidth(_TABLE_FIELDS.index(_f) + 1, _w)
         self.table.horizontalHeader().setSectionResizeMode(_IDX_COL, QHeaderView.ResizeMode.Fixed)
         self.table.setItemDelegateForColumn(_ROLE_COL, _RoleDelegate(self.table))
         self.table.itemChanged.connect(self._item_changed)
@@ -277,7 +230,63 @@ class SamplePositionTab(QWidget):
         self.map_widget.pointAddRequested.connect(self._add_from_map)
         self.map_widget.moveRequested.connect(self._move_to_position)
         self.map_widget.deleteRequested.connect(self._delete_selected)
-        splitter.addWidget(self.map_widget)
+        map_box = QWidget()
+        mb = QVBoxLayout(map_box)
+        mb.setContentsMargins(0, 4, 0, 0)
+        mb.setSpacing(3)
+        view_bar = QHBoxLayout()
+        view_bar.setSpacing(6)
+        view_bar.addWidget(QLabel("Map:"))
+        self.show_arrows_cb = QCheckBox("Arrows")
+        self.show_arrows_cb.setChecked(False)
+        self.show_arrows_cb.toggled.connect(
+            lambda v: self.map_widget.set_sequence_arrows_visible(v))
+        view_bar.addWidget(self.show_arrows_cb)
+
+        self.show_names_cb = QCheckBox("Names")
+        self.show_names_cb.setChecked(True)
+        self.show_names_cb.toggled.connect(
+            lambda v: self.map_widget.set_names_visible(v))
+        view_bar.addWidget(self.show_names_cb)
+
+        self.click_add_cb = QCheckBox("Click-add")
+        self.click_add_cb.setChecked(False)
+        self.click_add_cb.toggled.connect(
+            lambda v: self.map_widget.set_add_points_enabled(v))
+        view_bar.addWidget(self.click_add_cb)
+
+        view_bar.addStretch()
+        mb.addLayout(view_bar)
+        path_bar = QHBoxLayout()
+        path_bar.setSpacing(4)
+        path_bar.addWidget(QLabel("Path spacing (mm):"))
+        self.interp_edit = QDoubleSpinBox()
+        self.interp_edit.setRange(0.001, 100.0)
+        self.interp_edit.setValue(1.0)
+        self.interp_edit.setDecimals(3)
+        self.interp_edit.setFixedWidth(75)
+        self.interp_edit.valueChanged.connect(self._on_spacing_changed)
+        path_bar.addWidget(self.interp_edit)
+
+        self.interp_overlay_cb = QCheckBox("Show path")
+        self.interp_overlay_cb.setChecked(False)
+        self.interp_overlay_cb.toggled.connect(self._on_interp_overlay_toggled)
+        path_bar.addWidget(self.interp_overlay_cb)
+
+        self.interp_normals_cb = QCheckBox("Normals")
+        self.interp_normals_cb.setChecked(True)
+        self.interp_normals_cb.toggled.connect(self._on_interp_overlay_toggled)
+        path_bar.addWidget(self.interp_normals_cb)
+
+        self.save_interp_btn = QPushButton("Export Path CSV…")
+        self.save_interp_btn.setToolTip("Export spline-interpolated positions to CSV — does NOT modify or save the raw waypoints")
+        self.save_interp_btn.clicked.connect(self._save_interp_to_file)
+        path_bar.addWidget(self.save_interp_btn)
+
+        path_bar.addStretch()
+        mb.addLayout(path_bar)
+        mb.addWidget(self.map_widget, 1)
+        splitter.addWidget(map_box)
 
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 1)

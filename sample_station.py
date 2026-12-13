@@ -76,6 +76,7 @@ from position_models import DEFAULT_CONFIG
 from position_io import normalize_positions, blank_position
 from motor_panel import MotorPanel
 from beam_ioc import BeamIOC
+from camera_levels import CameraHistogramItem, robust_levels, CLIP_CHOICES, DEFAULT_CLIP
 from autofocus_worker import _AutofocusWorker
 from dialogs import SetupDialog, _CalibDialog
 from position_tab import SamplePositionTab
@@ -119,6 +120,8 @@ class SampleStation(QMainWindow):
         self._pva_thread = None
         self._center_initialized = False
         self._last_frame_time  = 0.0
+        self._levels: tuple[float, float] | None = None   # current display levels
+        self._setting_levels = False                       # guards programmatic level changes
         self._cam_fps_limit    = 15        # max display frames per second
 
         # ROI overlay PV state
@@ -171,13 +174,19 @@ class SampleStation(QMainWindow):
         v.setContentsMargins(6, 6, 6, 6)
         v.setSpacing(4)
         v.addWidget(self._build_motor_bar())
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_camera_tab(),    "Camera")
-        self.tabs.addTab(self._build_positions_tab(), "Sample Positions")
-        self.tabs.addTab(self._build_combined_tab(),  "Combined View")
-        self.tabs.setTabVisible(2, False)
-        self.tabs.currentChanged.connect(self._on_tab_changed)
-        v.addWidget(self.tabs, 1)
+        camera = self._build_camera_tab()
+        positions = QGroupBox("Sample Positions")
+        pl = QVBoxLayout(positions)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pl.addWidget(self._build_positions_tab())
+        main_split = QSplitter(Qt.Orientation.Horizontal)
+        main_split.addWidget(positions)
+        main_split.addWidget(camera)
+        main_split.setStretchFactor(0, 0)
+        main_split.setStretchFactor(1, 1)
+        main_split.setCollapsible(1, False)
+        main_split.setSizes([470, 1030])
+        v.addWidget(main_split, 1)
         self._build_menu_bar()
         self._connect_signals()
 
@@ -338,39 +347,40 @@ class SampleStation(QMainWindow):
         return bar
 
     def _build_camera_tab(self) -> QWidget:
+        """Centre pane: command bar, camera image, and the settings inspector."""
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(4, 4, 4, 4)
+        v.setSpacing(4)
 
-        # Top toolbar
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        def vsep():
+            f = QFrame()
+            f.setFrameShape(QFrame.Shape.VLine)
+            f.setFrameShadow(QFrame.Shadow.Sunken)
+            return f
 
-        toolbar.addWidget(QLabel("Cal. Factor:"))
-        self.cf_edit = QLineEdit()
-        self.cf_edit.setFixedWidth(88)
-        toolbar.addWidget(self.cf_edit)
-        self.calibrate_btn = QPushButton("Calibrate")
-        toolbar.addWidget(self.calibrate_btn)
+        # ── Command bar: run control first, then capture actions ─────────────
+        cmd = QHBoxLayout()
+        cmd.setSpacing(6)
+        self.cam_start_btn = QPushButton("▶ Start")
+        self.cam_start_btn.setObjectName("greenBtn")
+        self.cam_start_btn.setToolTip("Start camera acquisition")
+        cmd.addWidget(self.cam_start_btn)
+        self.cam_stop_btn = QPushButton("■ Stop")
+        self.cam_stop_btn.setObjectName("redBtn")
+        self.cam_stop_btn.setToolTip("Stop camera acquisition")
+        cmd.addWidget(self.cam_stop_btn)
+        self.cam_state_lbl = QLabel("Camera: —")
+        self.cam_state_lbl.setObjectName("camStateLabel")
+        cmd.addWidget(self.cam_state_lbl)
+        cmd.addWidget(vsep())
 
-        sep0 = QFrame()
-        sep0.setFrameShape(QFrame.Shape.VLine)
-        sep0.setFrameShadow(QFrame.Shadow.Sunken)
-        toolbar.addWidget(sep0)
-
-        self.click_move_cb = QCheckBox("DoubleClick Move")
+        self.click_move_cb = QCheckBox("Double-click moves stage")
         self.click_move_cb.setChecked(True)
-        toolbar.addWidget(self.click_move_cb)
-        self.auto_add_cb = QCheckBox("Auto Add2List")
-        toolbar.addWidget(self.auto_add_cb)
-        self.add_pos_btn = QPushButton("Add Position")
-        self.add_pos_btn.setToolTip("Add current motor position to the list")
-        toolbar.addWidget(self.add_pos_btn)
-
-        sep1 = QFrame()
-        sep1.setFrameShape(QFrame.Shape.VLine)
-        sep1.setFrameShadow(QFrame.Shadow.Sunken)
-        toolbar.addWidget(sep1)
+        cmd.addWidget(self.click_move_cb)
+        self.auto_add_cb = QCheckBox("Add after move")
+        self.auto_add_cb.setToolTip("After a double-click move, add the new position to the list")
+        cmd.addWidget(self.auto_add_cb)
 
         # Focus section — hidden for now, kept for future use
         self.focus_lbl = QLabel("—")
@@ -380,123 +390,77 @@ class SampleStation(QMainWindow):
         self.af_cancel_btn.setObjectName("cancelBtn")
         for _fw in (self.focus_lbl, self.autofocus_btn, self.af_cancel_btn):
             _fw.setVisible(False)
+        cmd.addStretch()
+        v.addLayout(cmd)
 
-        self.cam_start_btn = QPushButton("▶ Start")
-        toolbar.addWidget(self.cam_start_btn)
-        self.cam_stop_btn = QPushButton("■ Stop")
-        toolbar.addWidget(self.cam_stop_btn)
-        self.cam_state_lbl = QLabel("Camera: —")
-        self.cam_state_lbl.setObjectName("camStateLabel")
-        toolbar.addWidget(self.cam_state_lbl)
-
-        sep2 = QFrame()
-        sep2.setFrameShape(QFrame.Shape.VLine)
-        sep2.setFrameShadow(QFrame.Shadow.Sunken)
-        toolbar.addWidget(sep2)
-
-        toolbar.addWidget(QLabel("Exp (s):"))
+        # ── Inspector widgets (created before the image: overlay setup reads them) ──
         self.acqtime_edit = QLineEdit()
-        self.acqtime_edit.setFixedWidth(60)
-        self.acqtime_edit.setToolTip("AcquireTime — exposure per frame (s)")
-        toolbar.addWidget(self.acqtime_edit)
-
-        toolbar.addWidget(QLabel("Period (s):"))
+        self.acqtime_edit.setToolTip("AcquireTime — exposure per frame (s). Press Enter to apply.")
         self.acqperiod_edit = QLineEdit()
-        self.acqperiod_edit.setFixedWidth(60)
-        self.acqperiod_edit.setToolTip("AcquirePeriod — time between frame starts (s)")
-        toolbar.addWidget(self.acqperiod_edit)
-
-        toolbar.addWidget(QLabel("Mode:"))
+        self.acqperiod_edit.setToolTip("AcquirePeriod — time between frame starts (s). Press Enter to apply.")
         self.imgmode_combo = QComboBox()
         self.imgmode_combo.addItems(["Single", "Multiple", "Continuous"])
-        self.imgmode_combo.setFixedWidth(100)
         self.imgmode_combo.setToolTip("ImageMode — detector acquisition mode")
-        toolbar.addWidget(self.imgmode_combo)
-
-        toolbar.addWidget(QLabel("Gain:"))
         self.gain_edit = QLineEdit()
-        self.gain_edit.setFixedWidth(60)
-        self.gain_edit.setToolTip("Gain — detector gain (15PS1:cam1:Gain)")
-        toolbar.addWidget(self.gain_edit)
+        self.gain_edit.setToolTip("Gain — detector gain. Press Enter to apply.")
 
-        sep3 = QFrame()
-        sep3.setFrameShape(QFrame.Shape.VLine)
-        sep3.setFrameShadow(QFrame.Shadow.Sunken)
-        toolbar.addWidget(sep3)
-
-        self.auto_adjust_cb = QCheckBox("Auto Adjust")
-        self.auto_adjust_cb.setChecked(False)
-        self.auto_adjust_cb.setToolTip("Auto-scale display levels on every frame")
-        toolbar.addWidget(self.auto_adjust_cb)
-
-        self.histogram_cb = QCheckBox("Histogram")
-        self.histogram_cb.setChecked(True)
-        self.histogram_cb.toggled.connect(lambda v: self.hist_widget.setVisible(v))
-        toolbar.addWidget(self.histogram_cb)
-
-        toolbar.addStretch()
-        v.addLayout(toolbar)
-
-        # ROI control row
-        roi_bar = QHBoxLayout()
-        roi_bar.setSpacing(6)
-        roi_bar.addWidget(QLabel("ROI:"))
-        roi_bar.addWidget(QLabel("X:"))
-        self.roi_x_spin = QSpinBox()
-        self.roi_x_spin.setRange(0, 9999)
-        self.roi_x_spin.setFixedWidth(65)
-        roi_bar.addWidget(self.roi_x_spin)
-        roi_bar.addWidget(QLabel("Y:"))
-        self.roi_y_spin = QSpinBox()
-        self.roi_y_spin.setRange(0, 9999)
-        self.roi_y_spin.setFixedWidth(65)
-        roi_bar.addWidget(self.roi_y_spin)
-        roi_bar.addWidget(QLabel("Size:"))
-        self.roi_size_spin = QSpinBox()
-        self.roi_size_spin.setRange(1, 9999)
-        self.roi_size_spin.setFixedWidth(65)
-        roi_bar.addWidget(self.roi_size_spin)
+        self.roi_x_spin = QSpinBox();    self.roi_x_spin.setRange(0, 9999)
+        self.roi_y_spin = QSpinBox();    self.roi_y_spin.setRange(0, 9999)
+        self.roi_size_spin = QSpinBox(); self.roi_size_spin.setRange(1, 9999)
         self.roi_center_btn = QPushButton("Center ROI")
-        self.roi_center_btn.setFixedWidth(90)
-        self.roi_center_btn.setToolTip("Move ROI to image center")
-        roi_bar.addWidget(self.roi_center_btn)
-        roi_bar.addStretch()
-        v.addLayout(roi_bar)
+        self.roi_center_btn.setToolTip("Move the camera ROI to the image centre")
 
-        # Overlay controls row
-        ov_bar = QHBoxLayout()
-        ov_bar.setSpacing(6)
         self._combined_show_labels_cb = QCheckBox("Labels")
         self._combined_show_labels_cb.setChecked(True)
         self._combined_show_labels_cb.toggled.connect(self._update_combined_overlay)
-        ov_bar.addWidget(self._combined_show_labels_cb)
-        self._combined_roi_only_cb = QCheckBox("ROI only")
+        self._combined_roi_only_cb = QCheckBox("Inside box only")
         self._combined_roi_only_cb.setChecked(True)
         self._combined_roi_only_cb.setToolTip(
-            "Only show positions whose pixel location falls inside the plot ROI box.\n"
+            "Only show positions whose pixel location falls inside the plot box.\n"
             "Points outside are less accurate due to calibration limits."
         )
         self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
-        ov_bar.addWidget(self._combined_roi_only_cb)
-        ov_bar.addWidget(QLabel("Box size (px):"))
         self._comb_roi_size_spin = QSpinBox()
         self._comb_roi_size_spin.setRange(10, 9999)
         _v0 = self._roi_vals
         _default_box = max(_v0['SizeX'], _v0['SizeY'], 200)
         self._comb_roi_size_spin.setValue(_default_box)
-        self._comb_roi_size_spin.setFixedWidth(70)
         self._comb_roi_size_spin.valueChanged.connect(self._on_comb_roi_size_changed)
-        ov_bar.addWidget(self._comb_roi_size_spin)
         self._comb_roi_center_btn = QPushButton("Center Box")
-        self._comb_roi_center_btn.setFixedWidth(80)
-        self._comb_roi_center_btn.setToolTip("Re-centre the plot ROI box on the camera ROI")
+        self._comb_roi_center_btn.setToolTip("Re-centre the plot box on the camera ROI")
         self._comb_roi_center_btn.clicked.connect(self._center_comb_plot_roi)
-        ov_bar.addWidget(self._comb_roi_center_btn)
-        ov_bar.addStretch()
-        v.addLayout(ov_bar)
+
+        self.cf_edit = QLineEdit()
+        self.cf_edit.setToolTip("Calibration factor (mm per pixel). Press Enter to apply.")
+        self.calibrate_btn = QPushButton("Calibrate…")
+        self.select_beam_cb = QCheckBox("Pick beam position on image")
+        self.select_beam_cb.setToolTip("While checked, a click on the image marks the beam centre")
+        self.beam_lbl = QLabel("BeamX=—, BeamY=—")
+        self.beam_lbl.setObjectName("statusLabel")
+
+        self.auto_adjust_cb = QCheckBox("Auto")
+        self.auto_adjust_cb.setChecked(False)
+        self.auto_adjust_cb.setToolTip(
+            "Keep fitting display levels to each frame, ignoring the darkest and\n"
+            "brightest pixels (Clip). Dragging the histogram handles turns this off.")
+        self.auto_adjust_cb.toggled.connect(self._on_auto_levels_toggled)
+        self.clip_combo = QComboBox()
+        self.clip_combo.addItems(CLIP_CHOICES)
+        self.clip_combo.setCurrentText(DEFAULT_CLIP)
+        self.clip_combo.setToolTip(
+            "Fraction of darkest and of brightest pixels ignored when fitting levels.\n"
+            "Raise it if hot pixels or reflections still wash out the image.")
+        self.clip_combo.currentTextChanged.connect(lambda _: self._fit_levels())
+        self.fit_levels_btn = QPushButton("Fit")
+        self.fit_levels_btn.setToolTip("Fit display levels to the current frame once")
+        self.fit_levels_btn.clicked.connect(self._fit_levels)
+        self.reset_levels_btn = QPushButton("Reset")
+        self.reset_levels_btn.setToolTip("Restore default display adjustment (Auto off, Clip 0.5%) and re-fit")
+        self.reset_levels_btn.clicked.connect(self._reset_levels)
 
         # Camera image + histogram
         self.gfx = pg.GraphicsLayoutWidget()
+        self.gfx.setBackground("w")   # camera frames are mostly dark; keep the surround light
         self.view_box = self.gfx.addViewBox(row=0, col=0)
         self.view_box.setAspectLocked(True)
         self.view_box.invertY(True)
@@ -523,44 +487,106 @@ class SampleStation(QMainWindow):
             self.view_box.addItem(_item)
         self.view_box.addItem(self._comb_plot_roi)
 
-        self.hist_widget = pg.HistogramLUTWidget()
-        self.hist_widget.setImageItem(self.image_item)
-        self.hist_widget.setFixedWidth(130)
+        self.hist_item = CameraHistogramItem()
+        self.hist_item.setImageItem(self.image_item)
+        self.hist_item.sigLevelChangeFinished.connect(self._on_hist_levels_dragged)
+        self.hist_widget = pg.GraphicsView()
+        self.hist_widget.setBackground("w")
+        self.hist_widget.setCentralItem(self.hist_item)
+        self.hist_widget.setMinimumHeight(160)
+        self.hist_widget.setToolTip(
+            "Drag the two handles (or the band) to set display levels.\n"
+            "Histogram height is sqrt(count), so faint regions stay visible.")
 
-        cam_split = QSplitter(Qt.Orientation.Horizontal)
-        cam_split.addWidget(self.gfx)
-        cam_split.addWidget(self.hist_widget)
-        cam_split.setStretchFactor(0, 1)
-        cam_split.setStretchFactor(1, 0)
-        v.addWidget(cam_split, stretch=1)
+        cam_row = QHBoxLayout()
+        cam_row.setSpacing(6)
+        cam_row.addWidget(self.gfx, 1)
+        cam_row.addWidget(self._build_inspector(), 0)
+        v.addLayout(cam_row, stretch=1)
 
-        # Bottom status bar
+        # ── Status line: read-outs only ──────────────────────────────────────
         status = QHBoxLayout()
         self.cursor_lbl = QLabel("X=0, Y=0, I=0")
         self.cursor_lbl.setObjectName("statusLabel")
         status.addWidget(self.cursor_lbl)
         status.addStretch()
-        self.select_beam_cb = QCheckBox("Select Beam Position")
-        status.addWidget(self.select_beam_cb)
-        self.beam_lbl = QLabel("BeamX=—, BeamY=—")
-        self.beam_lbl.setObjectName("statusLabel")
-        status.addWidget(self.beam_lbl)
         v.addLayout(status)
-
         return w
+
+    def _build_inspector(self) -> QWidget:
+        """Right-hand settings panel: grouped camera, overlay, calibration and display controls."""
+        def form_group(title, rows):
+            g = QGroupBox(title)
+            f = QFormLayout(g)
+            f.setContentsMargins(8, 6, 8, 6)
+            f.setSpacing(4)
+            f.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+            for label, widget in rows:
+                if label is None:
+                    f.addRow(widget)
+                else:
+                    f.addRow(label, widget)
+            return g
+
+        def hrow(*widgets):
+            box = QWidget()
+            h = QHBoxLayout(box)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4)
+            for wdg in widgets:
+                h.addWidget(wdg)
+            return box
+
+        acq = form_group("Acquisition", [
+            ("Exposure (s):", self.acqtime_edit),
+            ("Period (s):",   self.acqperiod_edit),
+            ("Mode:",         self.imgmode_combo),
+            ("Gain:",         self.gain_edit),
+        ])
+        roi = form_group("Camera ROI (px)", [
+            ("X / Y:", hrow(self.roi_x_spin, self.roi_y_spin)),
+            ("Size:",  hrow(self.roi_size_spin, self.roi_center_btn)),
+        ])
+        ov = form_group("Position Overlay", [
+            (None,        hrow(self._combined_show_labels_cb, self._combined_roi_only_cb)),
+            ("Box (px):", hrow(self._comb_roi_size_spin, self._comb_roi_center_btn)),
+        ])
+        cal = form_group("Calibration", [
+            ("mm / px:", hrow(self.cf_edit, self.calibrate_btn)),
+            (None,       self.select_beam_cb),
+            (None,       self.beam_lbl),
+        ])
+
+        disp = QGroupBox("Display")
+        dl = QVBoxLayout(disp)
+        dl.setContentsMargins(8, 6, 8, 6)
+        dl.setSpacing(4)
+        dl.addWidget(hrow(self.auto_adjust_cb, QLabel("Clip:"), self.clip_combo))
+        dl.addWidget(hrow(self.fit_levels_btn, self.reset_levels_btn))
+        dl.addWidget(self.hist_widget, stretch=1)
+
+        panel = QWidget()
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(6)
+        for g in (acq, roi, ov, cal):
+            pl.addWidget(g)
+        pl.addWidget(disp, stretch=1)
+
+        # Scrolls only if the screen is too short to show every group.
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(250)
+        return scroll
 
     def _build_positions_tab(self) -> QWidget:
         self.pos_tab = SamplePositionTab(station=self)
         self.pos_tab.positionsChanged.connect(self._invalidate_interp_cache)
         self.pos_tab.positionsChanged.connect(self._update_combined_overlay)
         return self.pos_tab
-
-    def _build_combined_tab(self) -> QWidget:
-        return QWidget()
-
-    def _on_tab_changed(self, idx: int):
-        if self.tabs.tabText(idx) == "Camera":
-            self._update_combined_overlay()
 
     def _center_comb_plot_roi(self):
         """Centre the plot ROI square on the current camera ROI."""
@@ -723,7 +749,6 @@ class SampleStation(QMainWindow):
 
         # Camera tab
         self.cf_edit.returnPressed.connect(self.cfChanged)
-        self.add_pos_btn.clicked.connect(self.addPosition)
         self.calibrate_btn.clicked.connect(self.openCalibration)
         self.autofocus_btn.clicked.connect(self._run_autofocus)
         self.af_cancel_btn.clicked.connect(self._cancel_autofocus)
@@ -954,16 +979,54 @@ class SampleStation(QMainWindow):
             color = "#d97706"   # amber — intermediate state
         self.cam_state_lbl.setStyleSheet(f"color: {color}; font-size: 8.5pt;")
 
-    def _show_gray(self, gray):
-        auto = self.auto_adjust_cb.isChecked()
-        if gray.dtype == np.uint8:
-            self.image_item.setImage(gray, autoLevels=auto,
-                                     levels=None if auto else (0, 255))
-        else:
-            # Raw counts: set levels on the first frame, then leave them to the
-            # histogram widget (or Auto Adjust).
-            self.image_item.setImage(
-                gray, autoLevels=auto or not self._center_initialized)
+    def _clip_pct(self) -> float:
+        return float(self.clip_combo.currentText().rstrip("%"))
+
+    def _show_gray(self, gray, fit: bool = False):
+        """Display a frame. Levels are re-fitted on the first frame, on Fit, and
+        on every frame while Auto is on; otherwise the user's levels are kept."""
+        auto  = self.auto_adjust_cb.isChecked()
+        first = self._levels is None
+        refit = fit or first or auto
+        if refit:
+            lo, hi = robust_levels(gray, self._clip_pct())
+            if auto and not (fit or first):
+                # Exponential smoothing stops the display pumping frame to frame.
+                a = 0.3
+                lo = self._levels[0] + a * (lo - self._levels[0])
+                hi = self._levels[1] + a * (hi - self._levels[1])
+            self._levels = (lo, hi)
+        self._setting_levels = True
+        try:
+            self.image_item.setImage(gray, autoLevels=False, levels=self._levels)
+        finally:
+            self._setting_levels = False
+        if fit or first or (auto and self.hist_item.needs_reframe(*self._levels)):
+            self.hist_item.frame_levels(*self._levels)
+
+    def _fit_levels(self):
+        if self.image is not None:
+            self._show_gray(self.image, fit=True)
+
+    def _reset_levels(self):
+        for w in (self.auto_adjust_cb, self.clip_combo):
+            w.blockSignals(True)
+        self.auto_adjust_cb.setChecked(False)
+        self.clip_combo.setCurrentText(DEFAULT_CLIP)
+        for w in (self.auto_adjust_cb, self.clip_combo):
+            w.blockSignals(False)
+        self._fit_levels()
+
+    def _on_auto_levels_toggled(self, on: bool):
+        if on:
+            self._fit_levels()
+
+    def _on_hist_levels_dragged(self):
+        if self._setting_levels:
+            return
+        self._levels = tuple(float(v) for v in self.hist_item.getLevels())
+        if self.auto_adjust_cb.isChecked():
+            self.auto_adjust_cb.setChecked(False)
 
     @pyqtSlot(str, object)
     def _on_image_data(self, _pvname: str, value):
@@ -989,8 +1052,7 @@ class SampleStation(QMainWindow):
                 self.focus_lbl.setText(f"{fp:.3f}")
             else:
                 self.focus_lbl.setText("(cv2 N/A)")
-            if self.tabs.currentWidget() is self.tabs.widget(0):
-                self._update_combined_overlay()
+            self._update_combined_overlay()
         except Exception as e:
             print(f"[camera] {e}")
 
@@ -1028,8 +1090,7 @@ class SampleStation(QMainWindow):
                 self.focus_lbl.setText(f"{fp:.3f}")
             else:
                 self.focus_lbl.setText("(cv2 N/A)")
-            if self.tabs.currentWidget() is self.tabs.widget(0):
-                self._update_combined_overlay()
+            self._update_combined_overlay()
         except Exception as e:
             print(f"[pva frame] {e}")
 
