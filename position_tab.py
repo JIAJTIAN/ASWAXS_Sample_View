@@ -138,6 +138,7 @@ class SamplePositionTab(QWidget):
         file_menu.addSeparator()
         file_menu.addAction("Save",                self._save)
         file_menu.addAction("Save As…",            self._save_as)
+        file_menu.addAction("Save Selected As…",   self._save_selected_as)
         file_menu.addAction("Save As… (Split CSV)", self._save_as_split)
         file_menu.addSeparator()
         file_menu.addAction("Export Bluesky CSV",         self._export_bluesky)
@@ -619,8 +620,15 @@ class SamplePositionTab(QWidget):
             return
         menu = QMenu(self)
         act_move = menu.addAction("Move to Position")
-        if menu.exec(self.table.viewport().mapToGlobal(point)) == act_move:
+        menu.addSeparator()
+        n_sel = len(self._selected_rows())
+        act_save = menu.addAction(f"Save Selected As… ({n_sel})")
+        act_save.setEnabled(n_sel > 0)
+        chosen = menu.exec(self.table.viewport().mapToGlobal(point))
+        if chosen == act_move:
             self._move_to_position(row)
+        elif chosen == act_save:
+            self._save_selected_as()
 
     def _delete_selected(self):
         self._push_undo()
@@ -722,6 +730,25 @@ class SamplePositionTab(QWidget):
             return
         try:
             self.save_positions(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", str(e))
+
+    def _save_selected_as(self):
+        rows = self._selected_rows()
+        if not rows:
+            QMessageBox.information(self, "Save Selected", "Select one or more rows first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, f"Save {len(rows)} Selected Positions", "",
+            "CSV (*.csv);;JSON (*.json);;POS (*.pos)",
+        )
+        if not path:
+            return
+        # Deliberately leaves _current_path alone so File > Save still writes the full list.
+        selected = [self._positions[r] for r in rows if r < len(self._positions)]
+        try:
+            save_positions(path, selected, axis_names=self._axis_names)
+            self._add_recent(str(path))
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
 
