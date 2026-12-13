@@ -8,7 +8,7 @@ import json
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QCheckBox, QFileDialog, QMessageBox, QSplitter, QAbstractItemView,
+    QCheckBox, QFileDialog, QMessageBox, QAbstractItemView,
     QDialog, QDialogButtonBox, QFrame, QHeaderView, QTableWidget, QTableWidgetItem,
     QComboBox, QSpinBox, QDoubleSpinBox, QFormLayout, QMenu, QToolButton,
     QStyledItemDelegate,
@@ -198,9 +198,9 @@ class SamplePositionTab(QWidget):
         tmpl_bar.addStretch()
         main.addLayout(tmpl_bar)
 
-        # ── Splitter: table above, map (with its options) below ─────────
-        splitter = QSplitter(Qt.Orientation.Vertical)
-
+        # ── Table fills the list panel; the map (with its options) is built as
+        # a separate widget, self.map_panel, which the main window places in
+        # its own tab. ─────────────────────────────────────────────────────
         self.table = QTableWidget(0, 1 + len(_TABLE_FIELDS))
         self.table.setHorizontalHeaderLabels(["#"] + list(_TABLE_FIELDS))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -225,7 +225,7 @@ class SamplePositionTab(QWidget):
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_context_menu)
-        splitter.addWidget(self.table)
+        main.addWidget(self.table, 1)
 
         self.map_widget = PositionMapWidget()
         self.map_widget.pointSelected.connect(self._select_row)
@@ -234,8 +234,9 @@ class SamplePositionTab(QWidget):
         self.map_widget.moveRequested.connect(self._move_to_position)
         self.map_widget.deleteRequested.connect(self._delete_selected)
         map_box = QWidget()
+        self.map_panel = map_box
         mb = QVBoxLayout(map_box)
-        mb.setContentsMargins(0, 4, 0, 0)
+        mb.setContentsMargins(4, 4, 4, 4)
         mb.setSpacing(3)
         view_bar = QHBoxLayout()
         view_bar.setSpacing(6)
@@ -258,11 +259,9 @@ class SamplePositionTab(QWidget):
             lambda v: self.map_widget.set_add_points_enabled(v))
         view_bar.addWidget(self.click_add_cb)
 
-        view_bar.addStretch()
-        mb.addLayout(view_bar)
-        path_bar = QHBoxLayout()
-        path_bar.setSpacing(4)
-        path_bar.addWidget(QLabel("Spacing (mm):"))
+        view_bar.addSpacing(16)
+        path_bar = view_bar
+        path_bar.addWidget(QLabel("Path spacing (mm):"))
         self.interp_edit = QDoubleSpinBox()
         self.interp_edit.setRange(0.001, 100.0)
         self.interp_edit.setValue(1.0)
@@ -287,13 +286,8 @@ class SamplePositionTab(QWidget):
         path_bar.addWidget(self.save_interp_btn)
 
         path_bar.addStretch()
-        mb.addLayout(path_bar)
+        mb.addLayout(view_bar)
         mb.addWidget(self.map_widget, 1)
-        splitter.addWidget(map_box)
-
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        main.addWidget(splitter, 1)
 
     # ── Public API ─────────────────────────────────────────────────────────
 

@@ -180,9 +180,14 @@ class SampleStation(QMainWindow):
         pl = QVBoxLayout(positions)
         pl.setContentsMargins(4, 4, 4, 4)
         pl.addWidget(self._build_positions_tab())
+        # Right side: tab 1 = camera with all its controls, tab 2 = position map.
+        self.main_tabs = QTabWidget()
+        self.main_tabs.setDocumentMode(True)
+        self.main_tabs.addTab(camera, "Camera")
+        self.main_tabs.addTab(self.pos_tab.map_panel, "Position Map")
         main_split = QSplitter(Qt.Orientation.Horizontal)
         main_split.addWidget(positions)
-        main_split.addWidget(camera)
+        main_split.addWidget(self.main_tabs)
         main_split.setStretchFactor(0, 0)
         main_split.setStretchFactor(1, 1)
         main_split.setCollapsible(1, False)
@@ -992,7 +997,9 @@ class SampleStation(QMainWindow):
 
     @pyqtSlot(str, object)
     def _on_cam_state(self, _pvname: str, value):
-        text = str(value) if value is not None else "—"
+        # DetectorState_RBV is an enum PV: the monitor delivers the index (e.g. 7),
+        # so translate it to its name (e.g. "Waiting").
+        text = self._detector_state_name(value)
         self.cam_state_lbl.setText(f"● Camera: {text}")
         low = text.lower()
         if any(k in low for k in ("acquire", "idle", "wait")):
@@ -1002,6 +1009,28 @@ class SampleStation(QMainWindow):
         else:
             color = "#d97706"   # amber — intermediate state
         self.cam_state_lbl.setStyleSheet(f"color: {color}; font-size: 8.5pt;")
+
+    # areaDetector ADDriver DetectorState_RBV choices, used if the PV's own
+    # enum strings are not available yet.
+    _DETECTOR_STATES = ("Idle", "Acquire", "Readout", "Correct", "Saving",
+                        "Aborting", "Error", "Waiting", "Initializing",
+                        "Disconnected", "Aborted")
+
+    def _detector_state_name(self, value) -> str:
+        if value is None:
+            return "—"
+        if isinstance(value, str):
+            return value
+        try:
+            idx = int(value)
+        except (TypeError, ValueError):
+            return str(value)
+        strs = getattr(getattr(self, '_state_pv', None), 'enum_strs', None) or ()
+        if 0 <= idx < len(strs) and strs[idx]:
+            return str(strs[idx])
+        if 0 <= idx < len(self._DETECTOR_STATES):
+            return self._DETECTOR_STATES[idx]
+        return str(value)
 
     def _fit_view(self):
         self.view_box.autoRange(items=[self.image_item], padding=0)
