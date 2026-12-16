@@ -3,6 +3,7 @@
 # External deps: none (spline_interpolator; station motor RBV read via station ref).
 
 import os
+import re
 import copy
 import json
 
@@ -11,7 +12,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QFileDialog, QMessageBox, QAbstractItemView,
     QDialog, QDialogButtonBox, QFrame, QHeaderView, QTableWidget, QTableWidgetItem,
     QComboBox, QSpinBox, QDoubleSpinBox, QFormLayout, QMenu, QToolButton,
-    QStyledItemDelegate,
+    QStyledItemDelegate, QApplication, QInputDialog,
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QEvent, QItemSelectionModel,
@@ -68,10 +69,8 @@ class SamplePositionTab(QWidget):
         self._positions        = []
         self._updating         = False
         self._current_path     = None
-        self._pending_role_rows: list[int] = []
         self._undo_stack: list  = []   # snapshots of _positions before each mutation
         self._redo_stack: list  = []
-        self._drag_source_row: int = -1
         self._axis_names: dict = {"x": "x", "y": "y", "z": "z"}
         self._cached_interp: list | None = None   # non-destructive overlay cache
         self._recent_files: list[str] = self._load_recent_files()
@@ -203,17 +202,30 @@ class SamplePositionTab(QWidget):
         # its own tab. ─────────────────────────────────────────────────────
         self.table = QTableWidget(0, 1 + len(_TABLE_FIELDS))
         self.table.setHorizontalHeaderLabels(["#"] + list(_TABLE_FIELDS))
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        # Spreadsheet-style: select cells, ranges, whole columns (column header)
+        # or whole rows (row-number header). Rows are reordered by dragging the
+        # row-number header, so dragging across cells extends the selection.
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked |
+            QAbstractItemView.EditTrigger.EditKeyPressed |
+            QAbstractItemView.EditTrigger.AnyKeyPressed)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.installEventFilter(self)
-        self.table.setDragEnabled(True)
-        self.table.setAcceptDrops(True)
-        self.table.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.table.setDropIndicatorShown(True)
-        self.table.setDragDropOverwriteMode(False)
-        self.table.viewport().installEventFilter(self)  # captures source row + handles Drop
+        self.table.viewport().installEventFilter(self)
+        vh = self.table.verticalHeader()
+        vh.setSectionsMovable(True)
+        vh.sectionMoved.connect(self._on_header_row_moved)
+        self.table.setToolTip(
+            "Spreadsheet editing:\n"
+            "• Select cells, drag a range, or click a column header for the whole column\n"
+            "• Type a value + Enter → fills every selected cell in that column\n"
+            "• In x/y/z type +=0.5, -=0.5, *=2 or /=2 to shift/scale each selected value\n"
+            "• Ctrl+C / Ctrl+V copy and paste blocks (works with Excel)\n"
+            "• Click row numbers on the left to select rows; Delete removes selected rows;\n"
+            "  drag a row number to reorder")
         self.table.setColumnWidth(_IDX_COL, 36)
         # Compact widths so every column fits the side panel without scrolling.
         _widths = {"name": 90, "x": 64, "y": 64, "z": 64, "role": 78, "layout": 70}
@@ -474,48 +486,42 @@ class SamplePositionTab(QWidget):
         self.table.setUpdatesEnabled(False)
         self.table.setRowCount(len(self._positions))
         for r, pos in enumerate(self._positions):
+            # Existing items are updated in place (this also runs from inside
+            # itemChanged, where replacing the edited item would be unsafe).
             # Column 0: read-only sequence number
-            idx_item = QTableWidgetItem(str(r + 1))
-            idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(r, 0, idx_item)
+            idx_item = self.table.item(r, 0)
+            if idx_item is None:
+                idx_item = QTableWidgetItem()
+                idx_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                idx_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, 0, idx_item)
+            idx_item.setText(str(r + 1))
             # Columns 1+: position fields
             for c, field in enumerate(_TABLE_FIELDS):
-                item = QTableWidgetItem(str(pos.get(field, "")))
-                self.table.setItem(r, c + 1, item)
+                text = str(pos.get(field, ""))
+                item = self.table.item(r, c + 1)
+                if item is None:
+                    self.table.setItem(r, c + 1, QTableWidgetItem(text))
+                elif item.text() != text:
+                    item.setText(text)
         self.table.setUpdatesEnabled(True)
         self._updating = False
 
     def eventFilter(self, watched, event):
         if watched in (self.table, self.table.viewport()):
             if event.type() == QEvent.Type.KeyPress:
-                if event.key() == Qt.Key.Key_Delete:
-                    self._delete_selected()
+                if event.matches(QKeySequence.StandardKey.Copy):
+                    self._copy_cells()
                     return True
-            if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
-                self._pending_role_rows = self._selected_rows()
-        if watched is self.table.viewport():
-            if event.type() == QEvent.Type.MouseButtonPress:
-                # capture source row before drag starts (currentRow() is unreliable at Drop time)
-                idx = self.table.indexAt(event.pos())
-                self._drag_source_row = idx.row() if idx.isValid() else -1
-            elif event.type() == QEvent.Type.Drop:
-                # Handle row reorder ourselves — Qt's InternalMove corrupts cell data.
-                # Return True to consume the event so Qt never touches the model.
-                src = self._drag_source_row
-                dst = self.table.rowAt(int(event.position().y()))
-                if dst < 0:
-                    dst = len(self._positions) - 1
-                if src >= 0 and src != dst and src < len(self._positions):
-                    self._push_undo()
-                    item = self._positions.pop(src)
-                    self._positions.insert(dst, item)
-                    self._refresh_table()
-                    self._select_row(dst)
-                    self.map_widget.set_positions(self._positions)
-                    self.positionsChanged.emit(self.positions())
-                self._drag_source_row = -1
-                return True  # consume — do NOT let Qt process this drop
+                if event.matches(QKeySequence.StandardKey.Paste):
+                    self._paste_cells()
+                    return True
+                if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                    # Only whole selected rows are deleted; a cell/column selection
+                    # is never wiped by Delete (coordinates would silently become 0).
+                    if self._full_selected_rows():
+                        self._delete_selected()
+                    return True
         return super().eventFilter(watched, event)
 
     def _item_changed(self, item):
@@ -528,22 +534,23 @@ class SamplePositionTab(QWidget):
         if row >= len(self._positions):
             return
         field = _TABLE_FIELDS[col - 1]  # offset by leading "#" column
-        val   = item.text()
-        if field == "role":
-            # Apply to all selected rows when multiple are highlighted
-            rows_to_update = self._pending_role_rows if self._pending_role_rows else [row]
-            self._push_undo()
-            for r in rows_to_update:
-                if r < len(self._positions):
-                    self._positions[r]["role"] = val
-            self._pending_role_rows = []
-            self._commit()
-            return
-        if field in NUMERIC_FIELDS:
-            val = _flt(val)
-        self._push_undo()
-        self._positions[row][field] = val
-        self._commit(selected_row=row)
+        text  = item.text()
+        # Fill every selected cell in this column when the edited cell is part
+        # of a multi-cell selection (spreadsheet "type once, fill selection").
+        rows = sorted({i.row() for i in self.table.selectedIndexes() if i.column() == col})
+        if row not in rows:
+            rows = [row]
+        updates = {}
+        for r in rows:
+            if r >= len(self._positions):
+                continue
+            new = self._cell_value(field, text, self._positions[r].get(field))
+            if new is None:          # invalid number: keep the old value
+                continue
+            updates[(r, field)] = new
+        if not updates:
+            QApplication.beep()
+        self._apply_updates(updates)
 
     def _commit(self, selected_row: int | None = None):
         self._positions = normalize_positions(self._positions)
@@ -555,7 +562,6 @@ class SamplePositionTab(QWidget):
     def _selection_changed(self):
         rows = self._selected_rows()
         self.map_widget.set_selected_rows(rows)
-        self._pending_role_rows = rows
 
     def _select_row(self, row: int):
         self.table.selectRow(row)
@@ -573,7 +579,178 @@ class SamplePositionTab(QWidget):
             self.map_widget.set_selected_rows(rows)
 
     def _selected_rows(self) -> list:
-        return sorted(set(idx.row() for idx in self.table.selectionModel().selectedRows()))
+        """Rows touched by the selection (any selected cell counts)."""
+        return sorted({idx.row() for idx in self.table.selectionModel().selectedIndexes()})
+
+    def _full_selected_rows(self) -> list:
+        """Rows that are selected end to end (row-number header / Select All)."""
+        return sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
+
+    # ── Spreadsheet editing ────────────────────────────────────────────────
+
+    _REL_OP = re.compile(r"^\s*([+\-*/])=\s*(.+)$")
+
+    @classmethod
+    def _cell_value(cls, field: str, text: str, old):
+        """Value for one cell after entering *text*; None if invalid.
+
+        Numeric columns accept a number, or a relative edit applied to the cell's
+        own value: '+=0.5', '-=0.5', '*=2', '/=2'."""
+        if field not in NUMERIC_FIELDS:
+            return text
+        m = cls._REL_OP.match(text)
+        try:
+            if m:
+                op, arg = m.group(1), float(m.group(2))
+                cur = float(old or 0.0)
+                if op == "+":
+                    return cur + arg
+                if op == "-":
+                    return cur - arg
+                if op == "*":
+                    return cur * arg
+                return cur / arg if arg != 0 else None
+            return float(text.strip())
+        except (TypeError, ValueError):
+            return None
+
+    def _apply_updates(self, updates: dict, extra_rows: int = 0):
+        """Apply {(row, field): value} as one undo step and keep the selection."""
+        if not updates and not extra_rows:
+            self._refresh_table_keep_selection()
+            return
+        self._push_undo()
+        for _ in range(extra_rows):
+            self._positions.append(blank_position(len(self._positions)))
+        for (r, field), v in updates.items():
+            if 0 <= r < len(self._positions):
+                self._positions[r][field] = v
+        self._positions = normalize_positions(self._positions)
+        self._refresh_table_keep_selection()
+        self.map_widget.set_positions(self._positions)
+        self.map_widget.set_selected_rows(self._selected_rows())
+        self.positionsChanged.emit(self.positions())
+
+    def _refresh_table_keep_selection(self):
+        sm = self.table.selectionModel()
+        sel = sm.selection()
+        cur = self.table.currentIndex()
+        self._refresh_table()
+        sm.select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if cur.isValid():
+            sm.setCurrentIndex(cur, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _selected_cells(self, editable_only: bool = True) -> list:
+        return sorted((i.row(), i.column()) for i in self.table.selectedIndexes()
+                      if not editable_only or i.column() != _IDX_COL)
+
+    def _copy_cells(self):
+        cells = self._selected_cells(editable_only=False)
+        if not cells:
+            return
+        r0 = min(r for r, _ in cells); r1 = max(r for r, _ in cells)
+        c0 = min(c for _, c in cells); c1 = max(c for _, c in cells)
+        chosen = set(cells)
+        lines = []
+        for r in range(r0, r1 + 1):
+            row = []
+            for c in range(c0, c1 + 1):
+                it = self.table.item(r, c)
+                row.append(it.text() if (r, c) in chosen and it is not None else "")
+            lines.append("\t".join(row))
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def _paste_cells(self):
+        text = QApplication.clipboard().text()
+        if not text:
+            return
+        block = [ln.split("\t") for ln in text.rstrip("\r\n").replace("\r\n", "\n").split("\n")]
+        cells = self._selected_cells()
+        updates = {}
+        bad = 0
+        if len(block) == 1 and len(block[0]) == 1 and len(cells) > 1:
+            # one value → fill every selected cell
+            for r, c in cells:
+                field = _TABLE_FIELDS[c - 1]
+                v = self._cell_value(field, block[0][0], self._positions[r].get(field))
+                if v is None:
+                    bad += 1
+                else:
+                    updates[(r, field)] = v
+            self._apply_updates(updates)
+        else:
+            if cells:
+                r0, c0 = min(r for r, _ in cells), min(c for _, c in cells)
+            else:
+                cur = self.table.currentIndex()
+                r0, c0 = (cur.row(), cur.column()) if cur.isValid() else (len(self._positions), 1)
+            c0 = max(c0, 1)                         # never paste into "#"
+            extra = max(0, r0 + len(block) - len(self._positions))
+            for dr, vals in enumerate(block):
+                for dc, val in enumerate(vals):
+                    c = c0 + dc
+                    if c > len(_TABLE_FIELDS):
+                        break
+                    r = r0 + dr
+                    field = _TABLE_FIELDS[c - 1]
+                    old = self._positions[r].get(field) if r < len(self._positions) else 0.0
+                    v = self._cell_value(field, val, old)
+                    if v is None:
+                        bad += 1
+                    else:
+                        updates[(r, field)] = v
+            self._apply_updates(updates, extra_rows=extra)
+            # select the pasted block
+            sm = self.table.selectionModel()
+            sm.clearSelection()
+            last_c = min(c0 + max(len(v) for v in block) - 1, len(_TABLE_FIELDS))
+            from PyQt6.QtCore import QItemSelection
+            sm.select(QItemSelection(self.table.model().index(r0, c0),
+                                     self.table.model().index(r0 + len(block) - 1, last_c)),
+                      QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if bad:
+            QMessageBox.warning(self, "Paste",
+                                f"{bad} value(s) were not valid numbers and were skipped.")
+
+    def _bulk_numeric(self, op: str):
+        """Context-menu helper: add / multiply / set the selected x/y/z cells."""
+        cells = [(r, c) for r, c in self._selected_cells()
+                 if _TABLE_FIELDS[c - 1] in NUMERIC_FIELDS]
+        if not cells:
+            QMessageBox.information(self, "Edit Cells", "Select x, y or z cells first.")
+            return
+        titles = {"+": ("Add to Selected", "Add (use negative to subtract):", 0.0),
+                  "*": ("Multiply Selected", "Multiply by:", 1.0),
+                  "=": ("Set Selected", "Set value:", 0.0)}
+        title, label, default = titles[op]
+        val, ok = QInputDialog.getDouble(self, title, f"{label}\n({len(cells)} cells)",
+                                         default, -1e9, 1e9, 4)
+        if not ok:
+            return
+        text = f"{op}={val!r}" if op != "=" else repr(val)
+        updates = {}
+        for r, c in cells:
+            field = _TABLE_FIELDS[c - 1]
+            v = self._cell_value(field, text, self._positions[r].get(field))
+            if v is not None:
+                updates[(r, field)] = v
+        self._apply_updates(updates)
+
+    def _on_header_row_moved(self, _logical: int, old_visual: int, new_visual: int):
+        """Row reorder by dragging the row-number header."""
+        vh = self.table.verticalHeader()
+        vh.blockSignals(True)
+        vh.moveSection(new_visual, old_visual)   # undo the visual move; data drives order
+        vh.blockSignals(False)
+        if not (0 <= old_visual < len(self._positions)) or old_visual == new_visual:
+            return
+        self._push_undo()
+        self._positions.insert(new_visual, self._positions.pop(old_visual))
+        self._positions = normalize_positions(self._positions)
+        self._refresh_table()
+        self._select_row(new_visual)
+        self.map_widget.set_positions(self._positions)
+        self.positionsChanged.emit(self.positions())
 
     def _assign_role(self):
         role = self.bulk_role_combo.currentText()
@@ -627,12 +804,33 @@ class SamplePositionTab(QWidget):
         menu = QMenu(self)
         act_move = menu.addAction("Move to Position")
         menu.addSeparator()
+        n_num = sum(1 for _, c in self._selected_cells()
+                    if _TABLE_FIELDS[c - 1] in NUMERIC_FIELDS)
+        act_add = menu.addAction(f"Add to Selected Cells… ({n_num})")
+        act_mul = menu.addAction(f"Multiply Selected Cells… ({n_num})")
+        act_set = menu.addAction(f"Set Selected Cells… ({n_num})")
+        for a in (act_add, act_mul, act_set):
+            a.setEnabled(n_num > 0)
+        menu.addSeparator()
+        act_copy  = menu.addAction("Copy\tCtrl+C")
+        act_paste = menu.addAction("Paste\tCtrl+V")
+        menu.addSeparator()
         n_sel = len(self._selected_rows())
-        act_save = menu.addAction(f"Save Selected As… ({n_sel})")
+        act_save = menu.addAction(f"Save Selected As… ({n_sel} rows)")
         act_save.setEnabled(n_sel > 0)
         chosen = menu.exec(self.table.viewport().mapToGlobal(point))
         if chosen == act_move:
             self._move_to_position(row)
+        elif chosen == act_add:
+            self._bulk_numeric("+")
+        elif chosen == act_mul:
+            self._bulk_numeric("*")
+        elif chosen == act_set:
+            self._bulk_numeric("=")
+        elif chosen == act_copy:
+            self._copy_cells()
+        elif chosen == act_paste:
+            self._paste_cells()
         elif chosen == act_save:
             self._save_selected_as()
 
