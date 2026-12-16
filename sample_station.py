@@ -230,7 +230,7 @@ class SampleStation(QMainWindow):
 
         # ── Positions ────────────────────────────────────────────────────────
         pm = mb.addMenu("&Positions")
-        pm.addAction("📍 Capture from Stage", lambda: self.pos_tab._capture_from_stage())
+        pm.addAction("📍 Capture Position", lambda: self.pos_tab._capture_from_stage())
         pm.addSeparator()
         pm.addAction("Add Row",              lambda: self.pos_tab._add_row())
         pm.addAction("Delete Selected",      lambda: self.pos_tab._delete_selected())

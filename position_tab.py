@@ -149,7 +149,7 @@ class SamplePositionTab(QWidget):
         sep0 = QFrame(); sep0.setFrameShape(QFrame.Shape.VLine)
         sep0.setObjectName("toolSep"); top.addWidget(sep0)
 
-        self.capture_btn = QPushButton("Capture Stage")
+        self.capture_btn = QPushButton("Capture Position")
         self.capture_btn.setObjectName("actionBtn")
         self.capture_btn.setToolTip("Add the current motor position to the list (after the selected row)")
         self.capture_btn.clicked.connect(self._capture_from_stage)
@@ -393,17 +393,35 @@ class SamplePositionTab(QWidget):
 
     # ── Capture from stage ─────────────────────────────────────────────────
 
-    def _capture_from_stage(self):
+    def _read_stage_xyz(self):
+        """Current motor readbacks (x, y, z), or None after warning the user."""
         if self._station is None:
             QMessageBox.warning(self, "No Station", "Not connected to station.")
-            return
+            return None
         try:
-            x = float(self._station.x_motor.rbv_lbl.text())
-            y = float(self._station.y_motor.rbv_lbl.text())
-            z = float(self._station.z_motor.rbv_lbl.text())
+            return (float(self._station.x_motor.rbv_lbl.text()),
+                    float(self._station.y_motor.rbv_lbl.text()),
+                    float(self._station.z_motor.rbv_lbl.text()))
         except (ValueError, AttributeError):
             QMessageBox.warning(self, "No Readback", "Motor RBV not available.")
+            return None
+
+    def _update_row_from_stage(self, row: int):
+        """Overwrite x/y/z of one row with the current motor position (name/role kept)."""
+        if not (0 <= row < len(self._positions)):
             return
+        xyz = self._read_stage_xyz()
+        if xyz is None:
+            return
+        x, y, z = xyz
+        self._apply_updates({(row, "x"): x, (row, "y"): y, (row, "z"): z})
+        self.map_widget.set_selected_row(row)
+
+    def _capture_from_stage(self):
+        xyz = self._read_stage_xyz()
+        if xyz is None:
+            return
+        x, y, z = xyz
         self._push_undo()
         rows = self._selected_rows()
         idx  = rows[-1] + 1 if rows else len(self._positions)
@@ -803,6 +821,10 @@ class SamplePositionTab(QWidget):
             return
         menu = QMenu(self)
         act_move = menu.addAction("Move to Position")
+        sel_rows = self._selected_rows()
+        act_upd = menu.addAction("Update with Current Position")
+        act_upd.setToolTip("Replace x/y/z of the selected row with the motor readbacks")
+        act_upd.setEnabled(len(sel_rows) == 1)
         menu.addSeparator()
         n_num = sum(1 for _, c in self._selected_cells()
                     if _TABLE_FIELDS[c - 1] in NUMERIC_FIELDS)
@@ -821,6 +843,8 @@ class SamplePositionTab(QWidget):
         chosen = menu.exec(self.table.viewport().mapToGlobal(point))
         if chosen == act_move:
             self._move_to_position(row)
+        elif chosen == act_upd:
+            self._update_row_from_stage(sel_rows[0])
         elif chosen == act_add:
             self._bulk_numeric("+")
         elif chosen == act_mul:
