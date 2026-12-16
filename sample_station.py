@@ -442,13 +442,6 @@ class SampleStation(QMainWindow):
         self._combined_show_labels_cb = QCheckBox("Labels")
         self._combined_show_labels_cb.setChecked(True)
         self._combined_show_labels_cb.toggled.connect(self._update_combined_overlay)
-        self._combined_roi_only_cb = QCheckBox("Inside box only")
-        self._combined_roi_only_cb.setChecked(True)
-        self._combined_roi_only_cb.setToolTip(
-            "Only show positions whose pixel location falls inside the plot box.\n"
-            "Points outside are less accurate due to calibration limits."
-        )
-        self._combined_roi_only_cb.toggled.connect(self._update_combined_overlay)
         self._comb_roi_size_spin = QSpinBox()
         self._comb_roi_size_spin.setRange(10, 9999)
         _v0 = self._roi_vals
@@ -578,7 +571,7 @@ class SampleStation(QMainWindow):
             ("Size:",  hrow(self.roi_size_spin, self.roi_center_btn)),
         ])
         ov = form_group("Position Overlay", [
-            (None,        hrow(self._combined_show_labels_cb, self._combined_roi_only_cb)),
+            (None,        hrow(self._combined_show_labels_cb)),
             ("Box (px):", hrow(self._comb_roi_size_spin, self._comb_roi_center_btn)),
         ])
         cal = form_group("Calibration", [
@@ -701,28 +694,21 @@ class SampleStation(QMainWindow):
         ref_x, ref_y = self._beam_ref_pixel()
         mx_rbv  = self.x_motor.get_rbv()
         my_rbv  = self.y_motor.get_rbv()
-        roi_only = self._combined_roi_only_cb.isChecked()
-        rp = self._comb_plot_roi.pos()
-        rs = self._comb_plot_roi.size()
-        roi_x0, roi_y0 = float(rp.x()), float(rp.y())
-        roi_x1, roi_y1 = roi_x0 + float(rs.x()), roi_y0 + float(rs.y())
 
         from position_models import ROLE_COLORS
         from PyQt6.QtGui import QColor as _QC
 
-        # Build per-position pixel coords; track which are inside the plot ROI
+        # Per-position pixel coords; every position is drawn.
         px_all: list[float] = []   # pixel x for every position (for selection ring)
         py_all: list[float] = []   # pixel y for every position
-        visible: list[bool] = []   # True = inside plot ROI (or roi_only is off)
+        visible: list[bool] = []
 
         for pos in positions:
             px = ref_x + (float(pos.get("x", 0)) - mx_rbv) / self.cf
             py = ref_y + (float(pos.get("y", 0)) - my_rbv) / self.cf
             px_all.append(px)
             py_all.append(py)
-            visible.append(
-                not roi_only or (roi_x0 <= px <= roi_x1 and roi_y0 <= py <= roi_y1)
-            )
+            visible.append(True)
 
         # Scatter dots — only visible positions
         spots = []
