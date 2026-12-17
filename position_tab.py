@@ -22,7 +22,9 @@ from PyQt6.QtGui import QKeySequence, QShortcut
 from position_models import POSITION_FIELDS, NUMERIC_FIELDS, ROLE_PRESETS, PositionRecord
 
 # Fields shown in the table — group/solvent_group are data-model only (used by reducer export)
-_TABLE_FIELDS = [f for f in POSITION_FIELDS if f not in ("group", "solvent_group")]
+# name = sample name (FrameByFrame output name); role = experiment group.
+# group/solvent_group/layout stay in the data model but are not shown.
+_TABLE_FIELDS = [f for f in POSITION_FIELDS if f not in ("group", "solvent_group", "layout")]
 
 _IDX_COL  = 0                                   # read-only "#" sequence column
 _ROLE_COL = _TABLE_FIELDS.index("role") + 1    # shifted by the leading "#" column
@@ -49,7 +51,7 @@ class _RoleDelegate(QStyledItemDelegate):
         editor.setGeometry(option.rect)
 from position_io import (
     normalize_positions, blank_position, load_positions, save_positions,
-    export_bluesky_csv, export_bluesky_csv_split, export_reducer_pairs_csv, _flt,
+    is_skipped, register_axis_names, check_names,
 )
 from position_map_widget import PositionMapWidget
 from position_rack_builder import RackBuilderDialog
@@ -62,6 +64,7 @@ _RECENT_MAX  = 8
 
 class SamplePositionTab(QWidget):
     positionsChanged = pyqtSignal(list)
+    save_status      = pyqtSignal(str)
 
     def __init__(self, station=None, parent=None):
         super().__init__(parent)
@@ -135,14 +138,10 @@ class SamplePositionTab(QWidget):
         self._recent_menu = file_menu.addMenu("Open Recent")
         self._refresh_recent_menu()
         file_menu.addSeparator()
-        file_menu.addAction("Save",                self._save)
-        file_menu.addAction("Save As… (all rows)", self._save_as)
-        file_menu.addAction("Save Selected As…",   self._save_selected_as)
-        file_menu.addAction("Save As… (Split CSV)", self._save_as_split)
-        file_menu.addSeparator()
-        file_menu.addAction("Export Bluesky CSV",         self._export_bluesky)
-        file_menu.addAction("Export Bluesky CSV (Split)", self._export_bluesky_split)
-        file_menu.addAction("Export Reducer Pairs",       self._export_reducer)
+        file_menu.addAction("Save CSV\tCtrl+S",    self._save)
+        file_menu.addAction("Save CSV As…",         self._save_as)
+        file_menu.addAction("Save Selected As…",    self._save_selected_as)
+        file_menu.addAction("Save Split CSV…",      self._save_as_split)
         file_btn.setMenu(file_menu)
         top.addWidget(file_btn)
 
@@ -228,7 +227,7 @@ class SamplePositionTab(QWidget):
             "  drag a row number to reorder")
         self.table.setColumnWidth(_IDX_COL, 36)
         # Compact widths so every column fits the side panel without scrolling.
-        _widths = {"name": 90, "x": 64, "y": 64, "z": 64, "role": 78, "layout": 70}
+        _widths = {"name": 110, "x": 64, "y": 64, "z": 64, "role": 82}
         for _f, _w in _widths.items():
             self.table.setColumnWidth(_TABLE_FIELDS.index(_f) + 1, _w)
         self.table.horizontalHeader().setSectionResizeMode(_IDX_COL, QHeaderView.ResizeMode.Fixed)
@@ -306,6 +305,7 @@ class SamplePositionTab(QWidget):
     def set_axis_names(self, x_name: str, y_name: str, z_name: str):
         """Update display names for x/y/z columns (e.g. 's_x', 's_y', 's_z')."""
         self._axis_names = {"x": x_name, "y": y_name, "z": z_name}
+        register_axis_names(self._axis_names)
         labels = ["#"] + [self._axis_names.get(f, f) for f in _TABLE_FIELDS]
         self.table.setHorizontalHeaderLabels(labels)
 
@@ -940,24 +940,82 @@ class SamplePositionTab(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Load Error", str(e))
 
+    # One CSV serves EasyBluesky, FrameByFrame and this app (see position_io).
+    _CSV_FILTER = "CSV (*.csv)"
+
+    def _csv_path(self, title: str) -> str:
+        start = str(self._current_path) if self._current_path else ""
+        path, _ = QFileDialog.getSaveFileName(self, title, start, self._CSV_FILTER)
+        if path and not path.lower().endswith(".csv"):
+            path += ".csv"
+        return path
+
+    def _names_ok(self, positions, table_rows=None) -> bool:
+        """Warn about names FrameByFrame can't use; True = go ahead and save.
+
+        table_rows maps an index in `positions` to its table row (Save Selected).
+        "Fix Names" cancels the save and selects the offending rows.
+        """
+        problems = check_names(positions,
+                               [r + 1 for r in table_rows] if table_rows else None)
+        if not problems:
+            return True
+        rows = [table_rows[i] if table_rows else i for i, _ in problems]
+        lines = [f"Row {r + 1}: {msg}" for r, (_, msg) in zip(rows, problems)]
+        shown = lines[:12]
+        if len(lines) > 12:
+            shown.append(f"… and {len(lines) - 12} more")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Check Sample Names")
+        box.setText(f"{len(problems)} name problem(s). FrameByFrame uses the name "
+                    "as the output name, so measured rows need a unique, "
+                    "non-blank, file-name-safe name.")
+        box.setInformativeText("\n".join(shown))
+        fix = box.addButton("Fix Names", QMessageBox.ButtonRole.RejectRole)
+        box.addButton("Save Anyway", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(fix)
+        box.exec()
+        if box.clickedButton() is fix:
+            self._select_rows_from_map(sorted(set(rows)))
+            return False
+        return True
+
+    def _report_saved(self, path, positions):
+        n_skip = sum(1 for p in positions if is_skipped(p))
+        msg = f"Saved {len(positions) - n_skip} positions"
+        if n_skip:
+            msg += f" (+{n_skip} Skip rows commented out)"
+        msg += f" → {path}"
+        win = self.window()
+        if hasattr(win, "statusBar"):
+            win.statusBar().showMessage(msg, 8000)
+        self.save_status.emit(msg)
+
     def _save(self):
-        if self._current_path:
-            try:
-                self.save_positions(str(self._current_path))
-            except Exception as e:
-                QMessageBox.critical(self, "Save Error", str(e))
-        else:
-            self._save_as()
+        """Save to the current CSV; asks for a file the first time."""
+        if not self._names_ok(self._positions):
+            return
+        path = str(self._current_path) if self._current_path else ""
+        if not path.lower().endswith(".csv"):     # never overwrite a JSON/POS source
+            path = self._csv_path("Save Positions CSV")
+            if not path:
+                return
+        try:
+            self.save_positions(path)
+            self._report_saved(path, self._positions)
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", str(e))
 
     def _save_as(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Positions", "",
-            "CSV (*.csv);;JSON (*.json);;POS (*.pos)",
-        )
+        if not self._names_ok(self._positions):
+            return
+        path = self._csv_path("Save Positions CSV As")
         if not path:
             return
         try:
             self.save_positions(path)
+            self._report_saved(path, self._positions)
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
 
@@ -966,17 +1024,18 @@ class SamplePositionTab(QWidget):
         if not rows:
             QMessageBox.information(self, "Save Selected", "Select one or more rows first.")
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, f"Save {len(rows)} Selected Positions", "",
-            "CSV (*.csv);;JSON (*.json);;POS (*.pos)",
-        )
+        rows = [r for r in rows if r < len(self._positions)]
+        selected = [self._positions[r] for r in rows]
+        if not self._names_ok(selected, table_rows=rows):
+            return
+        path = self._csv_path(f"Save {len(rows)} Selected Positions")
         if not path:
             return
         # Deliberately leaves _current_path alone so File > Save still writes the full list.
-        selected = [self._positions[r] for r in rows if r < len(self._positions)]
         try:
             save_positions(path, selected, axis_names=self._axis_names)
             self._add_recent(str(path))
+            self._report_saved(path, selected)
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
 
@@ -984,6 +1043,8 @@ class SamplePositionTab(QWidget):
         positions = self.positions()
         if not positions:
             QMessageBox.warning(self, "No Positions", "No positions to save.")
+            return
+        if not self._names_ok(positions):
             return
 
         dlg = QDialog(self)
@@ -1024,83 +1085,19 @@ class SamplePositionTab(QWidget):
             return
 
         try:
-            n_files = export_bluesky_csv_split(path, positions, chunk_spin.value())
+            stem_path, ext = os.path.splitext(path)
+            size = chunk_spin.value()
+            n_files = 0
+            for i in range(0, len(positions), size):
+                n_files += 1
+                save_positions(f"{stem_path}_{n_files:03d}{ext or '.csv'}",
+                               positions[i:i + size], axis_names=self._axis_names)
             stem = os.path.splitext(os.path.basename(path))[0]
             QMessageBox.information(self, "Saved",
                 f"Saved {len(positions)} points as {n_files} files:\n"
                 f"{stem}_001.csv … {stem}_{n_files:03d}.csv")
         except Exception as e:
             QMessageBox.critical(self, "Save Error", str(e))
-
-    def _export_bluesky(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Bluesky CSV", "", "CSV (*.csv)")
-        if path:
-            try:
-                export_bluesky_csv(path, self.positions())
-            except Exception as e:
-                QMessageBox.critical(self, "Export Error", str(e))
-
-    def _export_bluesky_split(self):
-        positions = self.positions()
-        if not positions:
-            QMessageBox.warning(self, "No Positions", "No positions to export.")
-            return
-
-        # Ask for chunk size
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Export Bluesky CSV — Split")
-        form = QFormLayout(dlg)
-
-        total_lbl = QLabel(f"Total points: {len(positions)}")
-        form.addRow(total_lbl)
-
-        chunk_spin = QSpinBox()
-        chunk_spin.setRange(10, 10000)
-        chunk_spin.setValue(200)
-        chunk_spin.setSuffix(" pts / plan")
-        form.addRow("Points per plan:", chunk_spin)
-
-        preview_lbl = QLabel()
-        form.addRow("Plans to create:", preview_lbl)
-
-        def _update():
-            import math
-            n = math.ceil(len(positions) / chunk_spin.value())
-            preview_lbl.setText(str(n))
-        chunk_spin.valueChanged.connect(_update)
-        _update()
-
-        bbox = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        bbox.accepted.connect(dlg.accept)
-        bbox.rejected.connect(dlg.reject)
-        form.addRow(bbox)
-
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Bluesky CSV (Split) — choose base filename", "", "CSV (*.csv)")
-        if not path:
-            return
-
-        try:
-            n_files = export_bluesky_csv_split(path, positions, chunk_spin.value())
-            import os
-            stem = os.path.splitext(os.path.basename(path))[0]
-            QMessageBox.information(self, "Export Complete",
-                f"Exported {len(positions)} points as {n_files} plan files:\n"
-                f"{stem}_001.csv … {stem}_{n_files:03d}.csv")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", str(e))
-
-    def _export_reducer(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Reducer Pairs", "", "CSV (*.csv)")
-        if path:
-            try:
-                export_reducer_pairs_csv(path, self.positions())
-            except Exception as e:
-                QMessageBox.critical(self, "Export Error", str(e))
 
     # ── Templates ──────────────────────────────────────────────────────────
 
