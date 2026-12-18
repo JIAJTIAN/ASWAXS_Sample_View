@@ -1,5 +1,5 @@
 # position_tab.py — SamplePositionTab widget: position table, map, file I/O, and path interpolation.
-# Debug entry point: check _refresh_table() combo signal wiring and _on_rows_moved() insert_at math.
+# Debug entry point: check _refresh_table() combo signal wiring and _move_rows_to() gap math.
 # External deps: none (spline_interpolator; station motor RBV read via station ref).
 
 import os
@@ -202,8 +202,9 @@ class SamplePositionTab(QWidget):
         self.table = QTableWidget(0, 1 + len(_TABLE_FIELDS))
         self.table.setHorizontalHeaderLabels(["#"] + list(_TABLE_FIELDS))
         # Spreadsheet-style: select cells, ranges, whole columns (column header)
-        # or whole rows (row-number header). Rows are reordered by dragging the
-        # row-number header, so dragging across cells extends the selection.
+        # or whole rows (row-number header). Selected rows are moved by dragging
+        # their row number (or "#" cell), so dragging across cells still extends
+        # the selection.
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(
@@ -215,16 +216,23 @@ class SamplePositionTab(QWidget):
         self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
         vh = self.table.verticalHeader()
-        vh.setSectionsMovable(True)
-        vh.sectionMoved.connect(self._on_header_row_moved)
+        vh.viewport().installEventFilter(self)
+        self._row_drag = None            # state of a row-move drag, see _row_drag_event
+        self._drop_lines = []
+        for host in (self.table.viewport(), vh.viewport()):
+            line = QFrame(host)
+            line.setStyleSheet("background:#1F6FEB;")
+            line.hide()
+            self._drop_lines.append(line)
         self.table.setToolTip(
             "Spreadsheet editing:\n"
             "• Select cells, drag a range, or click a column header for the whole column\n"
             "• Type a value + Enter → fills every selected cell in that column\n"
             "• In x/y/z type +=0.5, -=0.5, *=2 or /=2 to shift/scale each selected value\n"
             "• Ctrl+C / Ctrl+V copy and paste blocks (works with Excel)\n"
-            "• Click row numbers on the left to select rows; Delete removes selected rows;\n"
-            "  drag a row number to reorder")
+            "• Click row numbers on the left to select rows (Shift/Ctrl for several);\n"
+            "  Delete removes selected rows\n"
+            "• Drag the row number of a selected row to move all selected rows")
         self.table.setColumnWidth(_IDX_COL, 36)
         # Compact widths so every column fits the side panel without scrolling.
         _widths = {"name": 110, "x": 64, "y": 64, "z": 64, "role": 82}
@@ -526,6 +534,9 @@ class SamplePositionTab(QWidget):
         self._updating = False
 
     def eventFilter(self, watched, event):
+        if watched in (self.table.viewport(), self.table.verticalHeader().viewport()):
+            if self._row_drag_event(watched, event):
+                return True
         if watched in (self.table, self.table.viewport()):
             if event.type() == QEvent.Type.KeyPress:
                 if event.matches(QKeySequence.StandardKey.Copy):
@@ -754,19 +765,104 @@ class SamplePositionTab(QWidget):
                 updates[(r, field)] = v
         self._apply_updates(updates)
 
-    def _on_header_row_moved(self, _logical: int, old_visual: int, new_visual: int):
-        """Row reorder by dragging the row-number header."""
+    # ── Row move by drag ────────────────────────────────────────────────────
+    # Press on the row number (or "#" cell) of a selected row and drag: every
+    # selected row moves, as one block, to the gap under the blue line.
+    # Pressing an unselected row number keeps the normal select behaviour.
+
+    def _row_drag_event(self, watched, event) -> bool:
         vh = self.table.verticalHeader()
-        vh.blockSignals(True)
-        vh.moveSection(new_visual, old_visual)   # undo the visual move; data drives order
-        vh.blockSignals(False)
-        if not (0 <= old_visual < len(self._positions)) or old_visual == new_visual:
+        on_header = watched is vh.viewport()
+        et = event.type()
+        if et == QEvent.Type.MouseButtonPress:
+            if (event.button() != Qt.MouseButton.LeftButton
+                    or event.modifiers() & (Qt.KeyboardModifier.ShiftModifier |
+                                            Qt.KeyboardModifier.ControlModifier)):
+                return False
+            pos = event.position().toPoint()
+            row = vh.logicalIndexAt(pos.y())
+            if not on_header and self.table.columnAt(pos.x()) != _IDX_COL:
+                return False
+            rows = self._full_selected_rows()
+            if row < 0 or row not in rows:
+                return False
+            self._row_drag = {"rows": rows, "press_row": row, "start": pos,
+                              "active": False, "gap": None}
+            return True                     # keep the selection as it is
+        if self._row_drag is None:
+            return False
+        if et == QEvent.Type.MouseMove:
+            pos = event.position().toPoint()
+            d = self._row_drag
+            if not d["active"]:
+                if (pos - d["start"]).manhattanLength() < QApplication.startDragDistance():
+                    return True
+                d["active"] = True
+                self.table.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                vh.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            h = vh.viewport().height()
+            sb = self.table.verticalScrollBar()
+            if pos.y() < 12:                # auto-scroll near the edges
+                sb.setValue(sb.value() - 1)
+            elif pos.y() > h - 12:
+                sb.setValue(sb.value() + 1)
+            d["gap"] = self._drop_gap(pos.y())
+            self._show_drop_line(d["gap"])
+            return True
+        if et == QEvent.Type.MouseButtonRelease:
+            d, self._row_drag = self._row_drag, None
+            for line in self._drop_lines:
+                line.hide()
+            self.table.viewport().unsetCursor()
+            vh.viewport().unsetCursor()
+            if d["active"] and d["gap"] is not None:
+                self._move_rows_to(d["rows"], d["gap"])
+            else:                           # plain click on a selected row
+                self._select_rows_from_map([d["press_row"]])
+            return True
+        return False
+
+    def _drop_gap(self, y: int) -> int:
+        """Insertion gap (0..rowCount) for a viewport y coordinate."""
+        vh = self.table.verticalHeader()
+        n = self.table.rowCount()
+        row = vh.logicalIndexAt(y)
+        if row < 0:
+            return 0 if y < 0 or n == 0 or y < vh.sectionViewportPosition(0) else n
+        mid = vh.sectionViewportPosition(row) + vh.sectionSize(row) / 2
+        return row + 1 if y > mid else row
+
+    def _show_drop_line(self, gap: int):
+        vh = self.table.verticalHeader()
+        n = self.table.rowCount()
+        if n == 0:
+            return
+        if gap < n:
+            y = vh.sectionViewportPosition(gap)
+        else:
+            y = vh.sectionViewportPosition(n - 1) + vh.sectionSize(n - 1)
+        for line in self._drop_lines:
+            line.setGeometry(0, max(0, y - 1), line.parentWidget().width(), 3)
+            line.show()
+            line.raise_()
+
+    def _move_rows_to(self, rows: list, gap: int):
+        """Move the given rows, as one block in their current order, to `gap`."""
+        rows = sorted(r for r in set(rows) if 0 <= r < len(self._positions))
+        if not rows:
+            return
+        moving = set(rows)
+        block = [self._positions[r] for r in rows]
+        rest = [p for i, p in enumerate(self._positions) if i not in moving]
+        at = gap - sum(1 for r in rows if r < gap)
+        new_rows = list(range(at, at + len(block)))
+        if new_rows == rows:
+            self._select_rows_from_map(rows)
             return
         self._push_undo()
-        self._positions.insert(new_visual, self._positions.pop(old_visual))
-        self._positions = normalize_positions(self._positions)
+        self._positions = normalize_positions(rest[:at] + block + rest[at:])
         self._refresh_table()
-        self._select_row(new_visual)
+        self._select_rows_from_map(new_rows)
         self.map_widget.set_positions(self._positions)
         self.positionsChanged.emit(self.positions())
 
@@ -907,18 +1003,6 @@ class SamplePositionTab(QWidget):
             new_rows = [r - 1 for r in rows]
         self.set_positions(self._positions)
         self._restore_selection(new_rows, new_rows[0])
-
-    def _on_rows_moved(self, _src_parent, src_start: int, src_end: int,
-                       _dst_parent, dst_row: int):
-        """Sync self._positions after a drag-and-drop row reorder."""
-        self._push_undo()
-        moved = [self._positions.pop(src_start) for _ in range(src_end - src_start + 1)]
-        insert_at = dst_row if dst_row <= src_start else dst_row - (src_end - src_start + 1)
-        for i, p in enumerate(moved):
-            self._positions.insert(insert_at + i, p)
-        self._refresh_table()   # rebuilds cells from _positions and resets _updating
-        self.map_widget.set_positions(self._positions)
-        self.positionsChanged.emit(self.positions())
 
     # ── File operations ────────────────────────────────────────────────────
 
